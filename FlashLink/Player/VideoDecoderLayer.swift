@@ -22,6 +22,9 @@ final class VideoDecoderLayer {
     init() {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor.black.cgColor
+        if #available(iOS 15.0, *) {
+            displayLayer.preventsDisplaySleepDuringVideoPlayback = true
+        }
     }
 
     func configure(videoFormat: Int32, width: Int32, height: Int32, fps: Int32) {
@@ -64,40 +67,47 @@ final class VideoDecoderLayer {
     }
 
     func submitAnnexB(bytes: UnsafePointer<UInt8>, length: Int, frameType: Int32) -> Int32 {
-        let data = Data(bytes: bytes, count: length)
-        let nals = splitAnnexBNALs(data)
-        if nals.isEmpty { return 0 }
+        guard length > 0 else { return 0 }
+        let slices = scanAnnexBNALs(bytes: bytes, length: length)
+        if slices.isEmpty { return 0 }
 
         var paramChanged = false
-        var vclNals: [Data] = []
+        var vclSlices: [(offset: Int, length: Int)] = []
+        vclSlices.reserveCapacity(slices.count)
 
-        for nal in nals {
-            guard let firstByte = nal.first else { continue }
+        for slice in slices {
+            guard slice.length > 0 else { continue }
+            let firstByte = bytes[slice.offset]
             if isHevc {
                 let nalType = (firstByte >> 1) & 0x3F
                 switch nalType {
                 case 32:
-                    if vps != nal { vps = nal; paramChanged = true }
+                    let d = Data(bytes: bytes.advanced(by: slice.offset), count: slice.length)
+                    if vps != d { vps = d; paramChanged = true }
                 case 33:
-                    if sps != nal { sps = nal; paramChanged = true }
+                    let d = Data(bytes: bytes.advanced(by: slice.offset), count: slice.length)
+                    if sps != d { sps = d; paramChanged = true }
                 case 34:
-                    if pps != nal { pps = nal; paramChanged = true }
+                    let d = Data(bytes: bytes.advanced(by: slice.offset), count: slice.length)
+                    if pps != d { pps = d; paramChanged = true }
                 case 35, 39, 40: // AUD / SEI
                     break
                 default:
-                    vclNals.append(nal)
+                    vclSlices.append(slice)
                 }
             } else {
                 let nalType = firstByte & 0x1F
                 switch nalType {
                 case 7:
-                    if sps != nal { sps = nal; paramChanged = true }
+                    let d = Data(bytes: bytes.advanced(by: slice.offset), count: slice.length)
+                    if sps != d { sps = d; paramChanged = true }
                 case 8:
-                    if pps != nal { pps = nal; paramChanged = true }
+                    let d = Data(bytes: bytes.advanced(by: slice.offset), count: slice.length)
+                    if pps != d { pps = d; paramChanged = true }
                 case 6, 9: // SEI / AUD
                     break
                 default:
-                    vclNals.append(nal)
+                    vclSlices.append(slice)
                 }
             }
         }
@@ -107,63 +117,64 @@ final class VideoDecoderLayer {
         }
 
         guard let desc = formatDesc else {
-            // Need IDR with parameter sets
             return -1 // DR_NEED_IDR
         }
-        guard !vclNals.isEmpty else { return 0 }
+        guard !vclSlices.isEmpty else { return 0 }
 
-        // Build AVCC/HVCC length-prefixed payload
         var totalSize = 0
-        for nal in vclNals { totalSize += 4 + nal.count }
-
-        var avccData = Data(capacity: totalSize)
-        for nal in vclNals {
-            var lenBE = UInt32(nal.count).bigEndian
-            withUnsafeBytes(of: &lenBE) { avccData.append(contentsOf: $0) }
-            avccData.append(nal)
-        }
+        for s in vclSlices { totalSize += 4 + s.length }
 
         var blockBuffer: CMBlockBuffer?
-        let status = avccData.withUnsafeMutableBytes { raw -> OSStatus in
-            guard let ptr = raw.baseAddress else { return -1 }
-            let createRc = CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault,
-                memoryBlock: nil,
-                blockLength: totalSize,
-                blockAllocator: kCFAllocatorDefault,
-                customBlockSource: nil,
-                offsetToData: 0,
-                dataLength: totalSize,
-                flags: 0,
-                blockBufferOut: &blockBuffer
-            )
-            guard createRc == kCMBlockBufferNoErr, let blockBuffer else { return createRc }
-            return CMBlockBufferReplaceDataBytes(
-                with: ptr,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: totalSize
-            )
-        }
-        guard status == kCMBlockBufferNoErr, let block = blockBuffer else {
+        let createRc = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: totalSize,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: totalSize,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard createRc == kCMBlockBufferNoErr, let block = blockBuffer else {
             return -1
+        }
+
+        var writeOffset = 0
+        for s in vclSlices {
+            var lenBE = UInt32(s.length).bigEndian
+            let lenRc = withUnsafeBytes(of: &lenBE) { raw -> OSStatus in
+                guard let p = raw.baseAddress else { return -1 }
+                return CMBlockBufferReplaceDataBytes(
+                    with: p,
+                    blockBuffer: block,
+                    offsetIntoDestination: writeOffset,
+                    dataLength: 4
+                )
+            }
+            if lenRc != kCMBlockBufferNoErr { return -1 }
+            writeOffset += 4
+
+            let bodyRc = CMBlockBufferReplaceDataBytes(
+                with: bytes.advanced(by: s.offset),
+                blockBuffer: block,
+                offsetIntoDestination: writeOffset,
+                dataLength: s.length
+            )
+            if bodyRc != kCMBlockBufferNoErr { return -1 }
+            writeOffset += s.length
         }
 
         var sampleBuffer: CMSampleBuffer?
         var sampleSize = totalSize
-        var timing = CMSampleTimingInfo(
-            duration: CMTime.invalid,
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
-            decodeTimeStamp: CMTime.invalid
-        )
 
         let sbStatus = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,
             dataBuffer: block,
             formatDescription: desc,
             sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
             sampleSizeEntryCount: 1,
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuffer
@@ -179,10 +190,16 @@ final class VideoDecoderLayer {
                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
             )
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DoNotDisplay).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanFalse).toOpaque()
+            )
         }
 
         if displayLayer.status == .failed {
             displayLayer.flush()
+            return -1 // Request fresh IDR after decoder reset
         }
         displayLayer.enqueue(sb)
 
@@ -256,35 +273,34 @@ final class VideoDecoderLayer {
         }
     }
 
-    private func splitAnnexBNALs(_ data: Data) -> [Data] {
-        var nals: [Data] = []
-        let count = data.count
+    private func scanAnnexBNALs(bytes: UnsafePointer<UInt8>, length: Int) -> [(offset: Int, length: Int)] {
+        var slices: [(offset: Int, length: Int)] = []
+        slices.reserveCapacity(8)
         var i = 0
         var nalStart = -1
 
-        data.withUnsafeBytes { raw in
-            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            while i < count {
-                var scLen = 0
-                if i + 3 < count && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                    scLen = 4
-                } else if i + 2 < count && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+        while i < length {
+            var scLen = 0
+            if bytes[i] == 0 && i + 2 < length && bytes[i + 1] == 0 {
+                if bytes[i + 2] == 1 {
                     scLen = 3
-                }
-                if scLen > 0 {
-                    if nalStart >= 0 && i > nalStart {
-                        nals.append(Data(bytes: bytes.advanced(by: nalStart), count: i - nalStart))
-                    }
-                    nalStart = i + scLen
-                    i += scLen
-                } else {
-                    i += 1
+                } else if i + 3 < length && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                    scLen = 4
                 }
             }
-            if nalStart >= 0 && count > nalStart {
-                nals.append(Data(bytes: bytes.advanced(by: nalStart), count: count - nalStart))
+            if scLen > 0 {
+                if nalStart >= 0 && i > nalStart {
+                    slices.append((nalStart, i - nalStart))
+                }
+                nalStart = i + scLen
+                i += scLen
+            } else {
+                i += 1
             }
         }
-        return nals
+        if nalStart >= 0 && length > nalStart {
+            slices.append((nalStart, length - nalStart))
+        }
+        return slices
     }
 }

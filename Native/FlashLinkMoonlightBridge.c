@@ -270,7 +270,9 @@ int fl_ml_start(const char *address,
     drCallbacks.stop = vid_stop;
     drCallbacks.cleanup = vid_cleanup;
     drCallbacks.submitDecodeUnit = vid_submit;
-    drCallbacks.capabilities = CAPABILITY_DIRECT_SUBMIT;
+    // Use moonlight-common-c's dedicated video decode thread so AVSampleBufferDisplayLayer
+    // submission never stalls the UDP video receive socket and drops packets.
+    drCallbacks.capabilities = 0;
 
     AUDIO_RENDERER_CALLBACKS arCallbacks;
     LiInitializeAudioCallbacks(&arCallbacks);

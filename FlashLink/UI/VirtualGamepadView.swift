@@ -46,6 +46,7 @@ final class VirtualGamepadOverlayView: UIView {
 
     /// Pass touches outside interactive controls straight through to the stream canvas.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
         for sub in subviews.reversed() {
             guard !sub.isHidden, sub.alpha > 0.01, sub.isUserInteractionEnabled else { continue }
             let local = sub.convert(point, from: self)

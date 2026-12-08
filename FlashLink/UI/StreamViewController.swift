@@ -810,6 +810,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
