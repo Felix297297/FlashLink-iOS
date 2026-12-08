@@ -1,5 +1,8 @@
 # FlashLink-iOS
 
+> [!TIP]
+> **📖 完整圖文安裝與使用教學（Notion）**：[點此查看 FlashLink-iOS 完整教學](https://feline-lillipilli-14f.notion.site/FlashLink-iOS-4301f38eb70f802bad39ec96405b9dd1?source=copy_link)
+
 基於 [FlashLink](https://github.com/RicardoMin/FlashLink) 開發的獨立原生 **iOS (iPhone / iPad)** 低延遲遠端串流客戶端，採用 SwiftUI + VideoToolbox 硬體解碼 + Opus 音訊 + `moonlight-common-c` + `libdatachannel`，完整相容原版 Windows 主機端（`FlashLink-Windows-x64.exe`）。
 
 ---
