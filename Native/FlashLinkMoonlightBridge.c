@@ -3,12 +3,14 @@
 #include "Limelight.h"
 
 #include <opus_multistream.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static fl_ml_callbacks g_cb = {0};
-static char g_last_error[256] = {0};
+static char g_last_error[512] = {0};
+static char g_last_log[512] = {0};
 static uint8_t *g_video_buf = NULL;
 static size_t g_video_buf_cap = 0;
 
@@ -141,7 +143,8 @@ static void cl_stage_complete(int stage) {
 
 static void cl_stage_failed(int stage, int errorCode) {
     const char *name = LiGetStageName(stage);
-    snprintf(g_last_error, sizeof(g_last_error), "%s (err %d)", name ? name : "unknown", errorCode);
+    snprintf(g_last_error, sizeof(g_last_error), "%s (err %d) | %s",
+             name ? name : "unknown", errorCode, g_last_log);
     if (g_cb.on_stage) g_cb.on_stage(2, name, errorCode, g_cb.ctx);
 }
 
@@ -158,7 +161,26 @@ static void cl_connection_status_update(int status) {
 }
 
 static void cl_log_message(const char *format, ...) {
-    (void)format;
+    if (!format) return;
+    char line[256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+        line[--len] = '\0';
+    }
+    if (len == 0) return;
+    // Keep the most recent non-empty log lines for diagnostics
+    size_t cur = strlen(g_last_log);
+    if (cur + len + 4 >= sizeof(g_last_log)) {
+        snprintf(g_last_log, sizeof(g_last_log), "%s", line);
+    } else if (cur > 0) {
+        snprintf(g_last_log + cur, sizeof(g_last_log) - cur, " ; %s", line);
+    } else {
+        snprintf(g_last_log, sizeof(g_last_log), "%s", line);
+    }
 }
 
 static void cl_bitrate_result(uint32_t id, uint32_t status, uint32_t kbps) {
@@ -196,6 +218,7 @@ int fl_ml_start(const char *address,
     if (!address || !ri_key16 || !ri_iv16 || !callbacks) return -1;
     g_cb = *callbacks;
     g_last_error[0] = '\0';
+    g_last_log[0] = '\0';
 
     SERVER_INFORMATION serverInfo;
     LiInitializeServerInformation(&serverInfo);

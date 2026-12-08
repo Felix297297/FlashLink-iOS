@@ -259,7 +259,7 @@ final class StreamSessionManager: ObservableObject {
             phase = .connecting("正在啟動 Windows 桌面串流…")
             var riKeyBytes = [UInt8](repeating: 0, count: 16)
             _ = SecRandomCopyBytes(kSecRandomDefault, 16, &riKeyBytes)
-            let riKeyHex = FlashLinkPairingClient.hex(riKeyBytes)
+            let riKeyHex = FlashLinkPairingClient.hex(riKeyBytes).uppercased()
             let riKeyId = UInt32.random(in: 1...UInt32(Int32.max))
             var riIvBytes = [UInt8](repeating: 0, count: 16)
             var idBE = riKeyId.bigEndian
@@ -374,8 +374,9 @@ final class StreamSessionManager: ObservableObject {
                 guard let holder = gBridgeHolder else { return }
                 let stage = stageName.map { String(cString: $0) } ?? ""
                 if state == 2 {
+                    let detail = fl_ml_last_error().map { String(cString: $0) } ?? "\(stage)：\(errCode)"
                     DispatchQueue.main.async {
-                        holder.session?.connectResume?(.failure(WanRouteError.failed("串流階段失敗（\(stage)：\(errCode)）")))
+                        holder.session?.connectResume?(.failure(WanRouteError.failed("串流階段失敗（\(detail)）")))
                     }
                 } else if state == 3 {
                     DispatchQueue.main.async {
