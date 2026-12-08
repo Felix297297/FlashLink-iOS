@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #include "FlashLinkCrypto.h"
 
 #include <arpa/inet.h>
