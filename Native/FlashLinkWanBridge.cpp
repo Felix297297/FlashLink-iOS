@@ -60,6 +60,7 @@ fs::path g_signal_dir;
 fl_wan_event_cb g_cb = nullptr;
 void *g_cb_ctx = nullptr;
 std::mutex g_cb_mutex;
+std::string g_last_bridge_error;
 
 void emit(const Json &event) {
     std::lock_guard<std::mutex> lock(g_cb_mutex);
@@ -434,6 +435,9 @@ public:
         setsockopt(socket.get(), SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes));
         int reuse = 1;
         setsockopt(socket.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#ifdef SO_REUSEPORT
+        setsockopt(socket.get(), SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
         net::bind_local(socket, port);
     }
 
@@ -470,6 +474,9 @@ void run_bridge(fs::path dir, int base, std::string stun, std::string alternate_
         auto sock = net::create(SOCK_STREAM);
         int reuse = 1;
         setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#ifdef SO_REUSEPORT
+        setsockopt(sock.get(), SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
         net::bind_local(sock, base + route.offset);
         check(listen(sock.get(), 8) == 0, "could not listen on client port");
         listeners.emplace_back(std::move(sock));
@@ -581,6 +588,7 @@ int fl_wan_bridge_start(const char *signal_dir,
         std::lock_guard<std::mutex> cblock(g_cb_mutex);
         g_cb = cb;
         g_cb_ctx = ctx;
+        g_last_bridge_error.clear();
     }
 
     std::string stun_s = stun ? stun : "";
@@ -591,6 +599,10 @@ int fl_wan_bridge_start(const char *signal_dir,
         try {
             run_bridge(dir, base_port, stun_s, alt_s);
         } catch (const std::exception &e) {
+            {
+                std::lock_guard<std::mutex> cblock(g_cb_mutex);
+                g_last_bridge_error = e.what();
+            }
             emit({{"event", "error"}, {"message", e.what()}});
         }
         rtc::Cleanup().wait_for(1200ms);
@@ -614,6 +626,11 @@ void fl_wan_bridge_stop(void) {
 
 int fl_wan_bridge_is_running(void) {
     return g_running.load() ? 1 : 0;
+}
+
+const char *fl_wan_bridge_last_error(void) {
+    std::lock_guard<std::mutex> cblock(g_cb_mutex);
+    return g_last_bridge_error.c_str();
 }
 
 } // extern "C"

@@ -132,7 +132,9 @@ final class WanRouteClient {
         while Date() < deadline {
             if closed { throw WanRouteError.failed("連線已取消") }
             if fl_wan_bridge_is_running() == 0 && !FileManager.default.fileExists(atPath: url.path) {
-                throw WanRouteError.failed("跨網 P2P 連線引擎意外中止，請檢查網路或 TURN 設定。")
+                let err = fl_wan_bridge_last_error().map { String(cString: $0) } ?? ""
+                let hint = err.isEmpty ? "" : "（\(err)）"
+                throw WanRouteError.failed("跨網 P2P 連線失敗\(hint)。5G 行動網路常為對稱型 NAT 無法直接打洞，建議改用 Tailscale、Cloudflare WSS 隧道，或設定個人 TURN 中繼。")
             }
             if FileManager.default.fileExists(atPath: url.path),
                let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {

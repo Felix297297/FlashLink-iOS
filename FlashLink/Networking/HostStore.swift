@@ -8,6 +8,7 @@ final class HostStore: ObservableObject {
     @Published var hosts: [HostRecord] = []
     @Published var settings: StreamSettings = StreamSettings()
     @Published var shortcuts: [CustomShortcutKey] = CustomShortcutKey.defaults
+    @Published var games: [GameLauncherItem] = GameLauncherItem.defaults
 
     let appSupportDir: URL
     let clientCertURL: URL
@@ -20,6 +21,7 @@ final class HostStore: ObservableObject {
     private var hostsFile: URL { appSupportDir.appendingPathComponent("hosts.json") }
     private var settingsFile: URL { appSupportDir.appendingPathComponent("settings.json") }
     private var shortcutsFile: URL { appSupportDir.appendingPathComponent("shortcuts.json") }
+    private var gamesFile: URL { appSupportDir.appendingPathComponent("games.json") }
     private var uidFile: URL { appSupportDir.appendingPathComponent("uniqueid.txt") }
 
     private init() {
@@ -126,6 +128,12 @@ final class HostStore: ObservableObject {
         }
     }
 
+    func saveGames() {
+        if let data = try? JSONEncoder().encode(games) {
+            try? data.write(to: gamesFile, options: .atomic)
+        }
+    }
+
     private func loadAll() {
         if let data = try? Data(contentsOf: hostsFile),
            let loaded = try? JSONDecoder().decode([HostRecord].self, from: data) {
@@ -138,6 +146,10 @@ final class HostStore: ObservableObject {
         if let data = try? Data(contentsOf: shortcutsFile),
            let loaded = try? JSONDecoder().decode([CustomShortcutKey].self, from: data) {
             shortcuts = loaded
+        }
+        if let data = try? Data(contentsOf: gamesFile),
+           let loaded = try? JSONDecoder().decode([GameLauncherItem].self, from: data) {
+            games = loaded
         }
     }
 }

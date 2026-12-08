@@ -5,7 +5,18 @@ import UIKit
 struct StreamPlayerScreen: View {
     @ObservedObject var session: StreamSessionManager
     @ObservedObject var store = HostStore.shared
+
+    enum ControlTab: String, CaseIterable, Identifiable {
+        case quick = "快捷"
+        case games = "開 Game"
+        case quality = "畫質聲音"
+        case display = "防窺螢幕"
+        var id: String { rawValue }
+    }
+
     @State private var showControlCenter = false
+    @State private var activeTab: ControlTab = .quick
+    @State private var toastMessage: String?
     @State private var showTextInput = false
     @State private var imeText = ""
     @State private var showShortcutEditor = false
@@ -14,8 +25,14 @@ struct StreamPlayerScreen: View {
     @State private var newShortcutCtrl = false
     @State private var newShortcutAlt = false
     @State private var newShortcutShift = false
+    @State private var showAddGame = false
+    @State private var newGameName = ""
+    @State private var newGameKind: GameLauncherKind = .steamAppId
+    @State private var newGameTarget = ""
     @State private var toggleKeyboardToken = 0
     @State private var resetZoomToken = 0
+
+    private var accent: Color { store.settings.theme.accentColor }
 
     var body: some View {
         ZStack {
@@ -24,7 +41,14 @@ struct StreamPlayerScreen: View {
                 store: store,
                 toggleKeyboardToken: toggleKeyboardToken,
                 resetZoomToken: resetZoomToken,
-                onOpenControlCenter: { showControlCenter = true }
+                onOpenControlCenter: {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        showControlCenter.toggle()
+                    }
+                    if showControlCenter {
+                        Task { await session.refreshPrivacyAndDisplays() }
+                    }
+                }
             )
             .ignoresSafeArea()
 
@@ -40,11 +64,38 @@ struct StreamPlayerScreen: View {
                 }
                 .allowsHitTesting(false)
             }
+
+            if let toast = toastMessage {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.75))
+                        .clipShape(Capsule())
+                        .padding(.bottom, 26)
+                }
+                .transition(.opacity)
+                .allowsHitTesting(false)
+            }
+
+            // FlashLink-style Floating Glassmorphic Control Center Overlay
+            if showControlCenter {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showControlCenter = false
+                        }
+                    }
+
+                floatingControlPanel
+                    .transition(.scale(scale: 0.94).combined(with: .opacity))
+            }
         }
         .statusBarHidden(true)
-        .sheet(isPresented: $showControlCenter) {
-            controlCenterSheet
-        }
         .alert("輸入文字（支援中文輸入法）", isPresented: $showTextInput) {
             TextField("輸入要傳送到電腦的文字", text: $imeText)
             Button("傳送") {
@@ -55,6 +106,18 @@ struct StreamPlayerScreen: View {
         }
         .sheet(isPresented: $showShortcutEditor) {
             shortcutEditorSheet
+        }
+        .sheet(isPresented: $showAddGame) {
+            addGameSheet
+        }
+    }
+
+    private func showToast(_ msg: String) {
+        withAnimation { toastMessage = msg }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            withAnimation {
+                if toastMessage == msg { toastMessage = nil }
+            }
         }
     }
 
@@ -70,230 +133,552 @@ struct StreamPlayerScreen: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .background(Color.black.opacity(0.6))
-        .clipShape(Capsule())
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
     }
 
-    private var controlCenterSheet: some View {
-        NavigationView {
-            List {
-                Section("連線狀態") {
-                    HStack {
-                        Text("連線路徑")
-                        Spacer()
-                        Text(session.routeLabel.isEmpty ? "已連線" : session.routeLabel)
-                            .foregroundColor(.secondary)
+    // MARK: - Glassmorphic Floating Control Center
+
+    private var floatingControlPanel: some View {
+        VStack(spacing: 12) {
+            // Header
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.circle.fill")
+                        .foregroundColor(accent)
+                    Text("懸浮控制中心")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                }
+                Spacer()
+                Text("\(session.rttMs)ms · \(session.currentFps)fps")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.85))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(Capsule())
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) { showControlCenter = false }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundColor(.white.opacity(0.75))
+                }
+            }
+
+            // Tab Pills
+            HStack(spacing: 6) {
+                ForEach(ControlTab.allCases) { tab in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) { activeTab = tab }
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.caption.bold())
+                            .foregroundColor(activeTab == tab ? .white : .white.opacity(0.72))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(activeTab == tab ? accent : Color.white.opacity(0.10))
+                            .clipShape(Capsule())
                     }
-                    HStack {
-                        Text("即時延遲 / 幀率")
-                        Spacer()
-                        Text("\(session.rttMs) ms · \(session.currentFps) fps")
-                            .monospacedDigit()
-                            .foregroundColor(session.rttMs >= 80 ? .red : .secondary)
+                }
+            }
+
+            ScrollView(showsIndicators: false) {
+                switch activeTab {
+                case .quick: quickControlsTab
+                case .games: gameLauncherTab
+                case .quality: qualityAudioTab
+                case .display: privacyDisplayTab
+                }
+            }
+            .frame(maxHeight: 290)
+        }
+        .padding(16)
+        .frame(maxWidth: 420)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .environment(\.colorScheme, .dark)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(Color.white.opacity(0.22), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.45), radius: 24, x: 0, y: 12)
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: - Tab 1: Quick Controls (2x3 FlashLink Grid)
+
+    private var quickControlsTab: some View {
+        VStack(spacing: 12) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                gridTile(
+                    icon: store.settings.touchMode == .directTouch ? "hand.tap.fill" : "rectangle.and.hand.point.up.left.filled",
+                    title: store.settings.touchMode == .directTouch ? "直接觸控" : "觸控板模式",
+                    subtitle: "點擊切換",
+                    tint: Color.blue,
+                    active: true
+                ) {
+                    let next: TouchControlMode = store.settings.touchMode == .directTouch ? .trackpad : .directTouch
+                    store.settings.touchMode = next
+                    store.saveSettings()
+                    if next == .trackpad { session.applySystemCursor(visible: true) }
+                    showToast("已切換為 \(next.label)")
+                }
+
+                gridTile(
+                    icon: "keyboard.fill",
+                    title: "75% PC 鍵盤",
+                    subtitle: "三指輕點呼出",
+                    tint: accent,
+                    active: false
+                ) {
+                    showControlCenter = false
+                    toggleKeyboardToken += 1
+                }
+
+                gridTile(
+                    icon: "gamecontroller.fill",
+                    title: "虛擬手掣",
+                    subtitle: store.settings.showVirtualGamepad ? "已開啟" : "Xbox 佈局",
+                    tint: Color.purple,
+                    active: store.settings.showVirtualGamepad
+                ) {
+                    store.settings.showVirtualGamepad.toggle()
+                    store.saveSettings()
+                    showToast(store.settings.showVirtualGamepad ? "已開啟虛擬手掣" : "已關閉虛擬手掣")
+                }
+
+                gridTile(
+                    icon: "doc.on.clipboard.fill",
+                    title: "貼上剪貼簿",
+                    subtitle: "同步手機文字",
+                    tint: Color.mint,
+                    active: false
+                ) {
+                    if session.pasteClipboardToPC() {
+                        showToast("已將手機剪貼簿傳送到電腦")
+                        showControlCenter = false
+                    } else {
+                        showToast("手機剪貼簿目前係空嘅")
                     }
                 }
 
-                Section("觸控與輸入") {
-                    Picker("觸控模式", selection: Binding(
-                        get: { store.settings.touchMode },
-                        set: { mode in
-                            store.settings.touchMode = mode
-                            store.saveSettings()
-                            if mode == .trackpad {
-                                session.applySystemCursor(visible: true)
-                            }
-                        }
-                    )) {
-                        ForEach(TouchControlMode.allCases) { mode in
-                            Text(mode.label).tag(mode)
-                        }
+                gridTile(
+                    icon: "character.bubble.fill",
+                    title: "輸入中文",
+                    subtitle: "iOS 輸入法",
+                    tint: Color.indigo,
+                    active: false
+                ) {
+                    showControlCenter = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showTextInput = true }
+                }
+
+                gridTile(
+                    icon: "square.grid.2x2.fill",
+                    title: "螢幕快捷鍵",
+                    subtitle: store.settings.showPinnedShortcuts ? "顯示中 · 管理" : "已隱藏 · 管理",
+                    tint: Color.orange,
+                    active: store.settings.showPinnedShortcuts
+                ) {
+                    showShortcutEditor = true
+                }
+            }
+
+            // Sensitivity + Cursor + Zoom row
+            VStack(spacing: 8) {
+                HStack {
+                    Text("觸控板靈敏度")
+                        .font(.caption.bold())
+                        .foregroundColor(.white.opacity(0.85))
+                    Spacer()
+                    Text(String(format: "%.1f×", store.settings.trackpadSensitivity))
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.75))
+                }
+                Slider(value: Binding(
+                    get: { store.settings.trackpadSensitivity },
+                    set: { v in
+                        store.settings.trackpadSensitivity = v
+                        store.saveSettings()
                     }
-                    .pickerStyle(.segmented)
+                ), in: 0.3...6.0, step: 0.1)
+                .tint(accent)
 
-                    if store.settings.touchMode == .trackpad {
-                        VStack(alignment: .leading) {
-                            HStack {
-                                Text("觸控板靈敏度")
-                                Spacer()
-                                Text(String(format: "%.1f×", store.settings.trackpadSensitivity))
-                                    .foregroundColor(.secondary)
-                            }
-                            Slider(value: Binding(
-                                get: { store.settings.trackpadSensitivity },
-                                set: { v in
-                                    store.settings.trackpadSensitivity = v
-                                    store.saveSettings()
-                                }
-                            ), in: 0.3...6.0, step: 0.1)
-                        }
+                HStack(spacing: 8) {
+                    pillToggle(
+                        title: store.settings.showSystemCursor ? "顯示指標" : "隱藏指標",
+                        active: store.settings.showSystemCursor
+                    ) {
+                        session.applySystemCursor(visible: !store.settings.showSystemCursor)
                     }
-
-                    Toggle("顯示電腦滑鼠指標", isOn: Binding(
-                        get: { store.settings.showSystemCursor },
-                        set: { session.applySystemCursor(visible: $0) }
-                    ))
-
-                    Button("開關 75% PC 虛擬鍵盤（三指輕點）") {
-                        showControlCenter = false
-                        toggleKeyboardToken += 1
+                    pillToggle(
+                        title: store.settings.showPinnedShortcuts ? "快捷鍵開" : "快捷鍵關",
+                        active: store.settings.showPinnedShortcuts
+                    ) {
+                        store.settings.showPinnedShortcuts.toggle()
+                        store.saveSettings()
                     }
-
-                    Button("輸入文字（中文 / 長文本）") {
-                        showControlCenter = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            showTextInput = true
-                        }
-                    }
-
-                    Button("重設畫面縮放 (1×)") {
+                    pillToggle(title: "重設 1× 縮放", active: false) {
                         resetZoomToken += 1
                         showControlCenter = false
                     }
                 }
+            }
+            .padding(10)
+            .background(Color.white.opacity(0.07))
+            .cornerRadius(14)
+        }
+    }
 
-                Section("螢幕快捷按鍵") {
-                    Toggle("在畫面上顯示固定按鍵", isOn: Binding(
-                        get: { store.settings.showPinnedShortcuts },
-                        set: { v in
-                            store.settings.showPinnedShortcuts = v
-                            store.saveSettings()
-                        }
-                    ))
-                    Button("管理 / 新增自訂按鍵") {
-                        showShortcutEditor = true
+    // MARK: - Tab 2: One-Click Game & Steam Launcher
+
+    private var gameLauncherTab: some View {
+        VStack(spacing: 10) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                ForEach(store.games) { game in
+                    gridTile(
+                        icon: game.icon,
+                        title: game.name,
+                        subtitle: game.kind.label,
+                        tint: accent,
+                        active: false
+                    ) {
+                        showControlCenter = false
+                        showToast("正在啟動 \(game.name)…")
+                        Task { await session.launchGameShortcut(game) }
                     }
                 }
+            }
 
-                Section("即時畫質與串流狀態") {
-                    HStack {
-                        Text("畫質檔位")
-                        Spacer()
-                        Button("10M") { session.applyLiveBitrate(10000) }.buttonStyle(.bordered)
-                        Button("20M") { session.applyLiveBitrate(20000) }.buttonStyle(.bordered)
-                        Button("40M") { session.applyLiveBitrate(40000) }.buttonStyle(.bordered)
-                    }
-                    VStack(alignment: .leading) {
-                        HStack {
-                            Text("自訂碼率")
-                            Spacer()
-                            Text(String(format: "%.1f Mbps", Double(session.currentBitrateKbps) / 1000.0))
-                                .foregroundColor(.secondary)
-                        }
-                        Slider(value: Binding(
-                            get: { Double(session.currentBitrateKbps) },
-                            set: { session.currentBitrateKbps = Int($0) }
-                        ), in: 1000...100000, step: 1000, onEditingChanged: { editing in
-                            if !editing {
-                                session.applyLiveBitrate(session.currentBitrateKbps)
-                            }
-                        })
-                    }
+            Button {
+                showAddGame = true
+            } label: {
+                Label("新增 Steam 遊戲 / 本機 .exe 捷徑", systemImage: "plus.circle.fill")
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(accent.opacity(0.85))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
 
-                    Picker("幀率 (FPS)", selection: Binding(
-                        get: { session.currentStreamFps },
-                        set: { session.applyLiveFps($0) }
-                    )) {
-                        Text("30 FPS").tag(30)
-                        Text("60 FPS").tag(60)
-                        Text("90 FPS").tag(90)
-                        Text("120 FPS").tag(120)
-                    }
+    // MARK: - Tab 3: Live Quality & Audio Routing (Photo 1 Style)
 
-                    Picker("解析度", selection: Binding(
-                        get: { session.currentResolution },
-                        set: { session.applyLiveResolution($0) }
-                    )) {
-                        ForEach(ResolutionPreset.allCases) { r in
-                            Text(r.label).tag(r)
-                        }
-                    }
-
-                    Toggle("顯示即時延遲與幀率浮窗", isOn: Binding(
-                        get: { store.settings.showStatsHud },
-                        set: { v in
-                            store.settings.showStatsHud = v
-                            store.saveSettings()
-                        }
-                    ))
+    private var qualityAudioTab: some View {
+        VStack(spacing: 12) {
+            // Quality Presets
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("即時調畫質")
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text("NVENC 不停流生效")
+                        .font(.caption2.bold())
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.18))
+                        .clipShape(Capsule())
                 }
+                HStack(spacing: 8) {
+                    qualityPill("流暢 · 10M", kbps: 10000)
+                    qualityPill("高清 · 20M", kbps: 20000)
+                    qualityPill("超清 · 40M", kbps: 40000)
+                }
+                HStack {
+                    Text("目標碼率")
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.75))
+                    Spacer()
+                    Text("\(session.currentBitrateKbps / 1000) Mbps · \(session.currentResolution.rawValue) · \(session.currentStreamFps)幀")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.cyan)
+                }
+                Slider(value: Binding(
+                    get: { Double(session.currentBitrateKbps) },
+                    set: { session.currentBitrateKbps = Int($0) }
+                ), in: 1000...100000, step: 1000, onEditingChanged: { editing in
+                    if !editing { session.applyLiveBitrate(session.currentBitrateKbps) }
+                })
+                .tint(accent)
 
-                Section("聲音路由") {
-                    Picker("聲音播放位置", selection: Binding(
-                        get: { store.settings.audioRoute },
-                        set: { session.setAudioRoute($0) }
-                    )) {
-                        ForEach(AudioRouteMode.allCases) { m in
-                            Text(m.label).tag(m)
+                HStack(spacing: 6) {
+                    ForEach([30, 60, 90, 120], id: \.self) { fps in
+                        pillToggle(title: "\(fps) FPS", active: session.currentStreamFps == fps) {
+                            session.applyLiveFps(fps)
                         }
                     }
                 }
-
-                Section("隱私防窺與多螢幕") {
-                    HStack {
-                        Text("實體螢幕防窺黑屏")
-                        Spacer()
-                        Text(session.privacyState.rawValue)
-                            .foregroundColor(.secondary)
-                    }
-                    if session.privacyState == .on || session.privacyState == .off {
-                        Button(session.privacyState == .on ? "關閉防窺（恢復電腦螢幕）" : "開啟防窺（熄滅電腦實體螢幕）") {
-                            session.togglePrivacy(session.privacyState != .on)
+                HStack(spacing: 6) {
+                    ForEach(ResolutionPreset.allCases) { r in
+                        pillToggle(title: r.rawValue, active: session.currentResolution == r) {
+                            session.applyLiveResolution(r)
                         }
-                    } else if !session.privacyReason.isEmpty {
-                        Text(session.privacyReason)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
+                }
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.08))
+            .cornerRadius(14)
 
-                    if !session.displays.isEmpty {
-                        ForEach(Array(session.displays.enumerated()), id: \.element.id) { idx, disp in
-                            Button {
-                                session.selectDisplay(id: disp.id)
-                            } label: {
-                                HStack {
-                                    Text("顯示器 \(idx + 1) · \(disp.name)")
-                                    Spacer()
-                                    if disp.isCurrent {
-                                        Image(systemName: "checkmark")
-                                            .foregroundColor(store.settings.theme.accentColor)
-                                    }
+            // Full Desktop Audio Routing
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("全桌面音訊路由")
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text("保留電腦原音量")
+                        .font(.caption2)
+                        .foregroundColor(accent)
+                }
+                HStack(spacing: 6) {
+                    ForEach(AudioRouteMode.allCases) { mode in
+                        pillToggle(title: mode.label, active: store.settings.audioRoute == mode) {
+                            session.setAudioRoute(mode)
+                            showToast("聲音已切換：\(mode.label)")
+                        }
+                    }
+                }
+                Toggle("頂部即時延遲與幀率浮窗", isOn: Binding(
+                    get: { store.settings.showStatsHud },
+                    set: { v in
+                        store.settings.showStatsHud = v
+                        store.saveSettings()
+                    }
+                ))
+                .font(.caption)
+                .foregroundColor(.white)
+                .tint(accent)
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.08))
+            .cornerRadius(14)
+        }
+    }
+
+    // MARK: - Tab 4: Privacy & Multi-Display
+
+    private var privacyDisplayTab: some View {
+        VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("隱私防窺黑屏")
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text(session.privacyState.rawValue)
+                        .font(.caption.bold())
+                        .foregroundColor(session.privacyState == .on ? .green : .white.opacity(0.75))
+                }
+                if session.privacyState == .on || session.privacyState == .off {
+                    Button {
+                        session.togglePrivacy(session.privacyState != .on)
+                    } label: {
+                        Text(session.privacyState == .on ? "關閉防窺（恢復電腦實體螢幕）" : "開啟防窺（熄滅電腦實體螢幕）")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(session.privacyState == .on ? Color.orange : accent)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                } else if !session.privacyReason.isEmpty {
+                    Text(session.privacyReason)
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.7))
+                }
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.08))
+            .cornerRadius(14)
+
+            // Displays
+            VStack(alignment: .leading, spacing: 8) {
+                Text("多顯示器切換")
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                if !session.displays.isEmpty {
+                    ForEach(Array(session.displays.enumerated()), id: \.element.id) { idx, disp in
+                        Button {
+                            session.selectDisplay(id: disp.id)
+                        } label: {
+                            HStack {
+                                Text("顯示器 \(idx + 1) · \(disp.name)")
+                                    .font(.caption)
+                                    .foregroundColor(.white)
+                                Spacer()
+                                if disp.isCurrent {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(accent)
                                 }
                             }
+                            .padding(10)
+                            .background(disp.isCurrent ? accent.opacity(0.22) : Color.white.opacity(0.06))
+                            .cornerRadius(10)
                         }
-                    } else if !session.displayNotice.isEmpty {
-                        Text(session.displayNotice)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
+                } else {
+                    Text(session.displayNotice.isEmpty ? "正在讀取顯示器…" : session.displayNotice)
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.7))
                 }
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.08))
+            .cornerRadius(14)
 
-                Section {
-                    if session.privacyState == .on {
-                        Button("結束串流並恢復電腦螢幕") {
-                            showControlCenter = false
-                            session.disconnect(lockScreenOnPrivacy: false)
-                        }
-                        Button("結束串流並鎖定電腦 (Win+L)", role: .destructive) {
-                            showControlCenter = false
-                            session.disconnect(lockScreenOnPrivacy: true)
-                        }
-                    } else {
-                        Button("結束串流返回設備列表", role: .destructive) {
-                            showControlCenter = false
-                            session.disconnect()
-                        }
+            // Disconnect Actions
+            HStack(spacing: 8) {
+                if session.privacyState == .on {
+                    Button {
+                        showControlCenter = false
+                        session.disconnect(lockScreenOnPrivacy: false)
+                    } label: {
+                        Text("斷開並恢復螢幕")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.gray.opacity(0.5))
+                            .cornerRadius(10)
+                    }
+                    Button {
+                        showControlCenter = false
+                        session.disconnect(lockScreenOnPrivacy: true)
+                    } label: {
+                        Text("斷開並鎖屏")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.red.opacity(0.85))
+                            .cornerRadius(10)
+                    }
+                } else {
+                    Button {
+                        showControlCenter = false
+                        session.disconnect()
+                    } label: {
+                        Text("結束串流返回首頁")
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color.red.opacity(0.85))
+                            .cornerRadius(10)
                     }
                 }
             }
-            .navigationTitle("控制中心")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showControlCenter = false }
+        }
+    }
+
+    // MARK: - Helper UI Components
+
+    private func gridTile(icon: String, title: String, subtitle: String, tint: Color, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.body)
+                    .foregroundColor(active ? .white : tint)
+                    .frame(width: 34, height: 34)
+                    .background(active ? tint : tint.opacity(0.20))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.68))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(active ? tint.opacity(0.24) : Color.white.opacity(0.08))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(active ? tint.opacity(0.65) : Color.white.opacity(0.10), lineWidth: 1)
+            )
+            .cornerRadius(14)
+        }
+    }
+
+    private func qualityPill(_ label: String, kbps: Int) -> some View {
+        let selected = abs(session.currentBitrateKbps - kbps) < 1000
+        return Button {
+            session.applyLiveBitrate(kbps)
+        } label: {
+            Text(label)
+                .font(.caption2.bold())
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(selected ? Color.blue : Color.white.opacity(0.12))
+                .clipShape(Capsule())
+        }
+    }
+
+    private func pillToggle(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.bold())
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(active ? accent : Color.white.opacity(0.12))
+                .clipShape(Capsule())
+        }
+    }
+
+    private var addGameSheet: some View {
+        NavigationView {
+            Form {
+                Section("遊戲名稱與類型") {
+                    TextField("例如：艾爾登法環 / 某款 Galgame", text: $newGameName)
+                    Picker("啟動方式", selection: $newGameKind) {
+                        ForEach(GameLauncherKind.allCases) { kind in
+                            Text(kind.label).tag(kind)
+                        }
+                    }
+                }
+                Section(newGameKind == .steamAppId ? "Steam AppID" : "Windows .exe 路徑") {
+                    TextField(
+                        newGameKind == .steamAppId ? "例如 1245620" : "例如 D:\\Games\\MyGame\\game.exe",
+                        text: $newGameTarget
+                    )
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                }
+                Section {
+                    Button("儲存捷徑") {
+                        let name = newGameName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let target = newGameTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty, !target.isEmpty else { return }
+                        let icon = newGameKind == .exePath ? "app.badge.fill" : "gamecontroller.fill"
+                        store.games.append(GameLauncherItem(name: name, kind: newGameKind, target: target, icon: icon))
+                        store.saveGames()
+                        newGameName = ""
+                        newGameTarget = ""
+                        showAddGame = false
+                    }
                 }
             }
-            .task {
-                await session.refreshPrivacyAndDisplays()
+            .navigationTitle("新增遊戲捷徑")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showAddGame = false }
+                }
             }
         }
     }
@@ -379,8 +764,7 @@ struct StreamViewControllerWrapper: UIViewControllerRepresentable {
     let onOpenControlCenter: () -> Void
 
     func makeUIViewController(context: Context) -> StreamViewController {
-        let vc = StreamViewController(session: session, store: store, onOpenControlCenter: onOpenControlCenter)
-        return vc
+        StreamViewController(session: session, store: store, onOpenControlCenter: onOpenControlCenter)
     }
 
     func updateUIViewController(_ uiViewController: StreamViewController, context: Context) {
@@ -397,6 +781,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
     private let onOpenControlCenter: () -> Void
 
     private let videoCanvas = UIView()
+    private let gamepadView = VirtualGamepadOverlayView()
     private let orbButton = UIButton(type: .custom)
     private let keyboardView = VirtualKeyboardOverlayView()
     private let dockButton = UIButton(type: .system)
@@ -438,6 +823,11 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
         session.videoLayer.displayLayer.frame = videoCanvas.bounds
         videoCanvas.layer.addSublayer(session.videoLayer.displayLayer)
 
+        gamepadView.frame = view.bounds
+        gamepadView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        gamepadView.isHidden = !store.settings.showVirtualGamepad
+        view.addSubview(gamepadView)
+
         setupGestures()
         setupFloatingOrb()
         setupKeyboard()
@@ -461,6 +851,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
             lastResetZoomToken = resetZoomToken
             resetZoom()
         }
+        gamepadView.isHidden = !store.settings.showVirtualGamepad
+        orbButton.tintColor = UIColor(store.settings.theme.accentColor)
         rebuildShortcutButtons()
     }
 
@@ -539,7 +931,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
 
     @objc private func handleTwoFingerTap(_ g: UITapGestureRecognizer) {
         if store.settings.touchMode == .trackpad {
-            _ = fl_ml_send_mouse_button(0x07, 0x03) // BUTTON_RIGHT = 3
+            _ = fl_ml_send_mouse_button(0x07, 0x03)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
                 _ = fl_ml_send_mouse_button(0x08, 0x03)
             }
@@ -730,9 +1122,9 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
     private func setupFloatingOrb() {
         orbButton.frame = CGRect(x: 0, y: 0, width: 48, height: 48)
         orbButton.layer.cornerRadius = 24
-        orbButton.backgroundColor = UIColor.black.withAlphaComponent(0.58)
-        orbButton.layer.borderWidth = 1.5
-        orbButton.layer.borderColor = UIColor.white.withAlphaComponent(0.35).cgColor
+        orbButton.backgroundColor = UIColor.black.withAlphaComponent(0.62)
+        orbButton.layer.borderWidth = 1.6
+        orbButton.layer.borderColor = UIColor.white.withAlphaComponent(0.38).cgColor
         let img = UIImage(systemName: "bolt.fill")
         orbButton.setImage(img, for: .normal)
         orbButton.tintColor = UIColor(store.settings.theme.accentColor)

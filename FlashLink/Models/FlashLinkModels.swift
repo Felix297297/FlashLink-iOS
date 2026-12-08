@@ -127,8 +127,8 @@ enum AudioRouteMode: String, Codable, CaseIterable, Identifiable {
 }
 
 enum AudioAfterDisconnect: String, Codable, CaseIterable, Identifiable {
-    case follow = "follow"
-    case keepMute = "keep_mute"
+    case follow = "sync"
+    case keepMute = "mute"
 
     var id: String { rawValue }
 
@@ -136,6 +136,14 @@ enum AudioAfterDisconnect: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .follow: return "跟隨手機最後音量"
         case .keepMute: return "保持電腦靜音"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "mute", "keep_mute": self = .keepMute
+        default: self = .follow
         }
     }
 }
@@ -193,9 +201,53 @@ struct StreamSettings: Codable, Equatable {
     var showSystemCursor: Bool = true
     var showStatsHud: Bool = true
     var showPinnedShortcuts: Bool = true
+    var showVirtualGamepad: Bool = false
     var theme: ThemePreset = .sakura
     var orbNormX: Double = 0.06
     var orbNormY: Double = 0.22
+}
+
+enum GameLauncherKind: String, Codable, CaseIterable, Identifiable {
+    case steamBigPicture = "steam_bp"
+    case steamAppId = "steam_app"
+    case exePath = "exe_path"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .steamBigPicture: return "Steam 介面"
+        case .steamAppId: return "Steam 遊戲 (AppID)"
+        case .exePath: return "本機程式 / 遊戲 (.exe)"
+        }
+    }
+}
+
+struct GameLauncherItem: Codable, Identifiable, Equatable {
+    var id: String = UUID().uuidString
+    var name: String
+    var kind: GameLauncherKind
+    var target: String // e.g. "steam://open/bigpicture", "1245620", or "D:\Games\game.exe"
+    var icon: String = "gamecontroller.fill"
+
+    var runCommand: String {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch kind {
+        case .steamBigPicture:
+            return trimmed.isEmpty ? "steam://open/bigpicture" : trimmed
+        case .steamAppId:
+            if trimmed.lowercased().hasPrefix("steam://") { return trimmed }
+            return "steam://rungameid/\(trimmed)"
+        case .exePath:
+            if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") { return trimmed }
+            return trimmed.contains(" ") ? "\"\(trimmed)\"" : trimmed
+        }
+    }
+
+    static let defaults: [GameLauncherItem] = [
+        GameLauncherItem(id: "steam-bp", name: "Steam 大螢幕", kind: .steamBigPicture, target: "steam://open/bigpicture", icon: "sparkles.tv.fill"),
+        GameLauncherItem(id: "steam-lib", name: "Steam 遊戲庫", kind: .steamBigPicture, target: "steam://open/games", icon: "square.grid.2x2.fill"),
+    ]
 }
 
 struct CustomShortcutKey: Codable, Identifiable, Equatable {

@@ -28,6 +28,9 @@ void fl_wan_bridge_stop(void);
 /// Returns 1 if the bridge thread is currently active, 0 otherwise.
 int fl_wan_bridge_is_running(void);
 
+/// Returns the last error message from the bridge thread (empty string if none).
+const char *fl_wan_bridge_last_error(void);
+
 #ifdef __cplusplus
 }
 #endif

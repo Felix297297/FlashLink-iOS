@@ -54,6 +54,7 @@ final class StreamSessionManager: ObservableObject {
     private var settingReqId: UInt32 = 1
     private var pendingSettingCallbacks: [UInt32: (UInt32, UInt32) -> Void] = [:]
     private var connectResume: ((Result<Void, Error>) -> Void)?
+    private var pendingGameToLaunch: GameLauncherItem?
 
     init() {
         let s = store.settings
@@ -62,10 +63,11 @@ final class StreamSessionManager: ObservableObject {
         currentResolution = s.resolution
     }
 
-    func connect(host: HostRecord) {
+    func connect(host: HostRecord, launchGame: GameLauncherItem? = nil) {
         guard case .idle = phase else { return }
         userCancelled = false
         activeHost = host
+        pendingGameToLaunch = launchGame
         let s = store.settings
         currentBitrateKbps = s.bitrateKbps
         currentStreamFps = s.fps
@@ -258,7 +260,7 @@ final class StreamSessionManager: ObservableObject {
             // Launch Desktop (with automatic cancel + fresh launch fallback if a stale session was stuck)
             phase = .connecting("正在啟動 Windows 桌面串流…")
             let dims = currentResolution.dimensions(screenBounds: UIScreen.main.bounds.size)
-            let localAudioPlayMode = (!managedAudio && store.settings.audioRoute == .both) ? 1 : 0
+            let localAudioPlayMode = managedAudio ? 1 : (store.settings.audioRoute == .both ? 1 : 0)
 
             func attemptLaunchAndStart(resumeExisting: Bool) async throws {
                 var riKeyBytes = [UInt8](repeating: 0, count: 16)
@@ -327,6 +329,13 @@ final class StreamSessionManager: ObservableObject {
             startStatsLoop()
             await refreshPrivacyAndDisplays()
             phase = .streaming
+            if let game = pendingGameToLaunch {
+                pendingGameToLaunch = nil
+                Task {
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    await self.launchGameShortcut(game)
+                }
+            }
         } catch {
             if userCancelled {
                 phase = .idle
@@ -579,6 +588,49 @@ final class StreamSessionManager: ObservableObject {
                 displays = d.displays
             }
         }
+    }
+
+    /// Launch a Steam game, Steam Big Picture, or local Windows .exe via Win+R -> command -> Enter.
+    func launchGameShortcut(_ item: GameLauncherItem) async {
+        let cmd = item.runCommand
+        guard !cmd.isEmpty else { return }
+        let vkLWin = Int16(bitPattern: 0x8000 | 0x5B)
+        let vkR = Int16(bitPattern: 0x8000 | 0x52)
+        let vkEnter = Int16(bitPattern: 0x8000 | 0x0D)
+
+        // Win + R to open Windows Run dialog
+        _ = fl_ml_send_keyboard(vkLWin, 0x03, 0x08)
+        _ = fl_ml_send_keyboard(vkR, 0x03, 0x08)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        _ = fl_ml_send_keyboard(vkR, 0x04, 0x08)
+        _ = fl_ml_send_keyboard(vkLWin, 0x04, 0x00)
+
+        // Wait for Run dialog to gain focus
+        try? await Task.sleep(nanoseconds: 340_000_000)
+
+        // Send target path / steam:// URI
+        let utf8Bytes = Array(cmd.utf8)
+        _ = cmd.withCString { cstr in
+            fl_ml_send_utf8_text(cstr, UInt32(utf8Bytes.count))
+        }
+
+        try? await Task.sleep(nanoseconds: 140_000_000)
+
+        // Press Enter
+        _ = fl_ml_send_keyboard(vkEnter, 0x03, 0x00)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        _ = fl_ml_send_keyboard(vkEnter, 0x04, 0x00)
+    }
+
+    /// Paste iPhone clipboard text directly to the active Windows input field.
+    @discardableResult
+    func pasteClipboardToPC() -> Bool {
+        guard let text = UIPasteboard.general.string, !text.isEmpty else { return false }
+        let bytes = Array(text.utf8)
+        _ = text.withCString { cstr in
+            fl_ml_send_utf8_text(cstr, UInt32(bytes.count))
+        }
+        return true
     }
 
     private func nextReqId() -> UInt32 {
