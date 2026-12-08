@@ -255,55 +255,73 @@ final class StreamSessionManager: ObservableObject {
             lease.startHeartbeat(managedAudio: managedAudio)
             audioEngine.setLocalMuted(store.settings.audioRoute == .host)
 
-            // Launch Desktop
+            // Launch Desktop (with automatic cancel + fresh launch fallback if a stale session was stuck)
             phase = .connecting("正在啟動 Windows 桌面串流…")
-            var riKeyBytes = [UInt8](repeating: 0, count: 16)
-            _ = SecRandomCopyBytes(kSecRandomDefault, 16, &riKeyBytes)
-            let riKeyHex = FlashLinkPairingClient.hex(riKeyBytes).uppercased()
-            let riKeyId = UInt32.random(in: 1...UInt32(Int32.max))
-            var riIvBytes = [UInt8](repeating: 0, count: 16)
-            var idBE = riKeyId.bigEndian
-            withUnsafeBytes(of: &idBE) { ptr in
-                riIvBytes[0] = ptr[0]; riIvBytes[1] = ptr[1]; riIvBytes[2] = ptr[2]; riIvBytes[3] = ptr[3]
-            }
-
             let dims = currentResolution.dimensions(screenBounds: UIScreen.main.bounds.size)
             let localAudioPlayMode = (!managedAudio && store.settings.audioRoute == .both) ? 1 : 0
-            let rtspUrl = try await http.launchOrResumeDesktop(
-                appId: desktopApp.id,
-                isRunningSameApp: info.currentGame == desktopApp.id,
-                width: dims.width,
-                height: dims.height,
-                fps: currentStreamFps,
-                localAudioPlayMode: localAudioPlayMode,
-                riKeyHex: riKeyHex,
-                riKeyId: riKeyId
-            )
 
-            let effectiveRtspUrl: String
-            if connectIp == "127.0.0.1", var comps = URLComponents(string: rtspUrl) {
-                comps.host = "127.0.0.1"
-                effectiveRtspUrl = comps.string ?? rtspUrl
-            } else {
-                effectiveRtspUrl = rtspUrl
+            func attemptLaunchAndStart(resumeExisting: Bool) async throws {
+                var riKeyBytes = [UInt8](repeating: 0, count: 16)
+                _ = SecRandomCopyBytes(kSecRandomDefault, 16, &riKeyBytes)
+                let riKeyHex = FlashLinkPairingClient.hex(riKeyBytes).uppercased()
+                let riKeyId = UInt32.random(in: 1...UInt32(Int32.max))
+                var riIvBytes = [UInt8](repeating: 0, count: 16)
+                var idBE = riKeyId.bigEndian
+                withUnsafeBytes(of: &idBE) { ptr in
+                    riIvBytes[0] = ptr[0]; riIvBytes[1] = ptr[1]; riIvBytes[2] = ptr[2]; riIvBytes[3] = ptr[3]
+                }
+
+                let rtspUrl = try await http.launchOrResumeDesktop(
+                    appId: desktopApp.id,
+                    isRunningSameApp: resumeExisting,
+                    width: dims.width,
+                    height: dims.height,
+                    fps: currentStreamFps,
+                    localAudioPlayMode: localAudioPlayMode,
+                    riKeyHex: riKeyHex,
+                    riKeyId: riKeyId
+                )
+
+                let effectiveRtspUrl: String
+                if connectIp == "127.0.0.1", var comps = URLComponents(string: rtspUrl) {
+                    comps.host = "127.0.0.1"
+                    effectiveRtspUrl = comps.string ?? rtspUrl
+                } else {
+                    effectiveRtspUrl = rtspUrl
+                }
+
+                if userCancelled { return }
+                try await startMoonlight(
+                    address: connectIp,
+                    appVersion: info.appVersion,
+                    gfeVersion: info.gfeVersion,
+                    rtspUrl: effectiveRtspUrl,
+                    serverCodecModeSupport: info.codecSupport,
+                    width: dims.width,
+                    height: dims.height,
+                    fps: currentStreamFps,
+                    bitrateKbps: currentBitrateKbps,
+                    preferHevc: store.settings.preferHevc,
+                    isRemote: isRemote,
+                    riKey: riKeyBytes,
+                    riIv: riIvBytes
+                )
             }
 
-            if userCancelled { return }
-            try await startMoonlight(
-                address: connectIp,
-                appVersion: info.appVersion,
-                gfeVersion: info.gfeVersion,
-                rtspUrl: effectiveRtspUrl,
-                serverCodecModeSupport: info.codecSupport,
-                width: dims.width,
-                height: dims.height,
-                fps: currentStreamFps,
-                bitrateKbps: currentBitrateKbps,
-                preferHevc: store.settings.preferHevc,
-                isRemote: isRemote,
-                riKey: riKeyBytes,
-                riIv: riIvBytes
-            )
+            let wasRunning = (info.currentGame == desktopApp.id)
+            do {
+                try await attemptLaunchAndStart(resumeExisting: wasRunning)
+            } catch {
+                if wasRunning && !userCancelled {
+                    fl_ml_stop()
+                    phase = .connecting("正在重設舊工作階段並重新啟動串流…")
+                    try? await http.cancelApp()
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    try await attemptLaunchAndStart(resumeExisting: false)
+                } else {
+                    throw error
+                }
+            }
 
             lease.markLive()
             startStatsLoop()

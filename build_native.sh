@@ -18,6 +18,7 @@ if [ ! -d "$ML_DIR/.git" ]; then
   git -C "$ML_DIR" checkout "$COMMON_PIN"
   git -C "$ML_DIR" submodule update --init --recursive
   tr -d '\r' < "$PATCH_FILE" | git -C "$ML_DIR" apply -
+  python3 "$SCRIPT_DIR/Config/patch_platform_crypto.py" "$ML_DIR/src/PlatformCrypto.c"
 fi
 
 cmake -S "$SCRIPT_DIR/Native" -B "$NATIVE_BUILD" -G Ninja \
