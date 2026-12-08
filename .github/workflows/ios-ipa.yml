@@ -1,0 +1,62 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    name: Build Unsigned iOS IPA (arm64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install xcodegen cmake ninja
+
+      - name: Build iOS native static libraries (moonlight-common-c, opus, libdatachannel, mbedtls)
+        run: |
+          chmod +x build_native.sh
+          ./build_native.sh
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned FlashLink.app
+        run: |
+          xcodebuild \
+            -project FlashLink.xcodeproj \
+            -scheme FlashLink \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package FlashLink-iOS-unsigned.ipa
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/FlashLink.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          cd build/ipa
+          zip -qry "../FlashLink-iOS-unsigned.ipa" Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashlink-ios-arm64-unsigned
+          path: build/FlashLink-iOS-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14

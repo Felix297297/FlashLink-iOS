@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+import UIKit
+
+@MainActor
+final class StreamSessionManager: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case connecting(String)
+        case pairing(code: String)
+        case streaming
+        case reconnecting(String)
+        case failed(String)
+    }
+
+    @Published var phase: Phase = .idle
+    @Published var routeLabel: String = ""
+    @Published var rttMs: Int = 0
+    @Published var currentFps: Int = 0
+    @Published var currentBitrateKbps: Int = 20000
+    @Published var currentStreamFps: Int = 60
+    @Published var currentResolution: ResolutionPreset = .p1080
+    @Published var privacyState: PrivacyState = .checking
+    @Published var privacyReason: String = ""
+    @Published var displays: [DisplayInfo] = []
+    @Published var displayNotice: String = ""
+
+    let videoLayer = VideoDecoderLayer()
+    let audioEngine = AudioPlayerEngine()
+
+    private let store = HostStore.shared
+    private var activeHost: HostRecord?
+    private var activeConnectIp: String = ""
+    private var activeBasePort: Int = 47989
+    private var wanClient: WanRouteClient?
+    private var wssBridge: WssTunnelBridge?
+    private var controlLease: FlashLinkControlLease?
+    private var statsTimer: Timer?
+    private var userCancelled = false
+    private var settingReqId: UInt32 = 1
+    private var pendingSettingCallbacks: [UInt32: (UInt32, UInt32) -> Void] = [:]
+
+    private static weak var currentInstance: StreamSessionManager?
+
+    init() {
+        let s = store.settings
+        currentBitrateKbps = s.bitrateKbps
+        currentStreamFps = s.fps
+        currentResolution = s.resolution
+    }
+
+    func connect(host: HostRecord) {
+        guard case .idle = phase else { return }
+        userCancelled = false
+        activeHost = host
+        let s = store.settings
+        currentBitrateKbps = s.bitrateKbps
+        currentStreamFps = s.fps
+        currentResolution = s.resolution
+
+        Task {
+            await runConnectFlow(host: host, allowReconnect: true)
+        }
+    }
+
+    func disconnect(lockScreenOnPrivacy: Bool? = nil) {
+        userCancelled = true
+        statsTimer?.invalidate()
+        statsTimer = nil
+
+        let lease = controlLease
+        controlLease = nil
+
+        if let lock = lockScreenOnPrivacy {
+            Task.detached {
+                await lease?.leavePrivacy(lockScreen: lock)
+                lease?.stop(ended: true)
+            }
+        } else {
+            DispatchQueue.global().async {
+                lease?.stop(ended: true)
+            }
+        }
+
+        fl_ml_stop()
+        audioEngine.stop()
+        videoLayer.reset()
+        wanClient?.close()
+        wanClient = nil
+        wssBridge?.stop()
+        wssBridge = nil
+        phase = .idle
+    }
+
+    // MARK: - Connection & Reconnect Flow
+
+    private func runConnectFlow(host: HostRecord, allowReconnect: Bool) async {
+        var record = host
+        do {
+            var connectIp = ""
+            var connectPort = record.basePort
+            var isRemote = false
+
+            switch record.remoteMode {
+            case .wssTunnel:
+                guard !record.wssTunnelUrl.isEmpty else {
+                    throw WanRouteError.failed("尚未填入 Cloudflare / WSS 隧道網址。")
+                }
+                phase = .connecting("正在連線 Cloudflare / WSS 公網隧道…")
+                let bridge = WssTunnelBridge(tunnelUrl: record.wssTunnelUrl, accessToken: record.wssAccessToken, basePort: record.basePort)
+                wssBridge = bridge
+                let ep = try await bridge.start()
+                connectIp = ep.host
+                connectPort = ep.basePort
+                routeLabel = "Cloudflare WSS 隧道"
+                isRemote = true
+
+            case .directIpOrTailscale:
+                let addr = !record.directAddress.isEmpty ? record.directAddress : record.lanAddress
+                guard !addr.isEmpty else {
+                    throw WanRouteError.failed("請先設定電腦的 Tailscale IP 或 DDNS 位址。")
+                }
+                connectIp = addr
+                connectPort = record.directPort > 0 ? record.directPort : record.basePort
+                routeLabel = "指定 IP / Tailscale 直連"
+                isRemote = true
+
+            case .wanSignalingOnly:
+                guard record.paired, !record.serverCertPem.isEmpty else {
+                    throw WanRouteError.failed("跨網連線前請先在同一區域網路完成一次配對。")
+                }
+                phase = .connecting("正在初始化跨網 P2P / TURN…")
+                let wan = WanRouteClient(hostRecord: record, store: store)
+                wanClient = wan
+                let ep = try await wan.open { [weak self] msg in
+                    self?.phase = .connecting(msg)
+                }
+                connectIp = ep.host
+                connectPort = ep.basePort
+                routeLabel = wan.selectedRouteLabel
+                isRemote = true
+
+            case .autoLanThenWan:
+                phase = .connecting("正在探索區域網路電腦…")
+                if let lanFound = try? await LanDiscovery.scan(targetAddress: record.lanAddress.isEmpty ? nil : record.lanAddress, timeoutMs: 1200)
+                    .first(where: { $0.id == record.id }) {
+                    connectIp = lanFound.address
+                    connectPort = lanFound.basePort
+                    record.lanAddress = lanFound.address
+                    routeLabel = "區網直連"
+                    isRemote = false
+                } else if !record.lanAddress.isEmpty,
+                          let lanFound2 = try? await LanDiscovery.scan(timeoutMs: 1200).first(where: { $0.id == record.id }) {
+                    connectIp = lanFound2.address
+                    connectPort = lanFound2.basePort
+                    record.lanAddress = lanFound2.address
+                    routeLabel = "區網直連"
+                    isRemote = false
+                } else if !record.directAddress.isEmpty {
+                    phase = .connecting("正在嘗試指定 / Tailscale 位址…")
+                    connectIp = record.directAddress
+                    connectPort = record.directPort > 0 ? record.directPort : record.basePort
+                    routeLabel = "Tailscale / 公網直連"
+                    isRemote = true
+                } else if record.paired, !record.serverCertPem.isEmpty {
+                    phase = .connecting("區網未找到，切換至 FlashLink 跨網連線…")
+                    let wan = WanRouteClient(hostRecord: record, store: store)
+                    wanClient = wan
+                    let ep = try await wan.open { [weak self] msg in
+                        self?.phase = .connecting(msg)
+                    }
+                    connectIp = ep.host
+                    connectPort = ep.basePort
+                    routeLabel = wan.selectedRouteLabel
+                    isRemote = true
+                } else {
+                    throw WanRouteError.failed("找不到電腦。請確認兩端在同一個 Wi-Fi 區網完成首次配對，或在進階設定填入 Tailscale / WSS 位址。")
+                }
+            }
+
+            if userCancelled { return }
+            activeConnectIp = connectIp
+            activeBasePort = connectPort
+
+            let http = MoonlightHttpClient(
+                host: connectIp,
+                basePort: connectPort,
+                uniqueId: store.uniqueId,
+                serverCertSha256: record.id,
+                clientCertPem: store.clientCertPem,
+                clientKeyPem: store.clientKeyPem
+            )
+
+            // Check pairing or perform FlashLink Consent Pairing on LAN
+            var authedInfo: ServerInfo?
+            if record.paired && !record.serverCertPem.isEmpty {
+                phase = .connecting("正在驗證配對憑證…")
+                authedInfo = try? await http.getAuthenticatedServerInfo()
+            }
+
+            if authedInfo == nil || authedInfo?.pairStatus != 1 {
+                if record.remoteMode == .wanSignalingOnly {
+                    throw PairingError.rejected("電腦已取消授權，請回到同一區域網路重新配對。")
+                }
+                phase = .connecting("正在向電腦發送加密授權請求…")
+                let pairing = FlashLinkPairingClient(host: connectIp, basePort: connectPort, targetCertSha256: record.id, store: store)
+                let pairedResult = try await pairing.pair { [weak self] code in
+                    self?.phase = .pairing(code: code)
+                }
+                record.paired = true
+                record.serverCertPem = pairedResult.serverCertPem
+                record.uuid = pairedResult.uuid
+                authedInfo = try await http.getAuthenticatedServerInfo()
+            }
+
+            guard let info = authedInfo, info.pairStatus == 1 else {
+                throw PairingError.rejected("電腦尚未完成授權。")
+            }
+            record.lastRouteLabel = routeLabel
+            store.upsertHost(record)
+            activeHost = record
+
+            if userCancelled { return }
+            phase = .connecting("正在讀取桌面串流資訊…")
+            let apps = try await http.getAppList()
+            guard let desktopApp = apps.first(where: { $0.title == "Desktop" }) ?? apps.first else {
+                throw MoonlightHttpError.missingApp("電腦未提供 Desktop 桌面應用。")
+            }
+
+            // Prepare Audio & Control Lease
+            let lease = FlashLinkControlLease(
+                host: connectIp,
+                basePort: connectPort,
+                serverCertSha256: record.id,
+                routeMode: store.settings.audioRoute,
+                afterPolicy: store.settings.audioAfter,
+                store: store
+            )
+            self.controlLease = lease
+            let audioCaps = await lease.queryAudioCapability()
+            let managedAudio = audioCaps >= 2
+            lease.startHeartbeat(managedAudio: managedAudio)
+            audioEngine.setLocalMuted(store.settings.audioRoute == .pcOnly)
+
+            // Launch Desktop
+            phase = .connecting("正在啟動 Windows 桌面串流…")
+            var riKeyBytes = [UInt8](repeating: 0, count: 16)
+            _ = SecRandomCopyBytes(kSecRandomDefault, 16, &riKeyBytes)
+            let riKeyHex = FlashLinkPairingClient.hex(riKeyBytes)
+            let riKeyId = UInt32.random(in: 1...UInt32(Int32.max))
+            var riIvBytes = [UInt8](repeating: 0, count: 16)
+            var idBE = riKeyId.bigEndian
+            withUnsafeBytes(of: &idBE) { ptr in
+                riIvBytes[0] = ptr[0]; riIvBytes[1] = ptr[1]; riIvBytes[2] = ptr[2]; riIvBytes[3] = ptr[3]
+            }
+
+            let dims = currentResolution.dimensions(screenBounds: UIScreen.main.bounds.size)
+            let localAudioPlayMode = (!managedAudio && store.settings.audioRoute == .both) ? 1 : 0
+            let rtspUrl = try await http.launchOrResumeDesktop(
+                appId: desktopApp.id,
+                isRunningSameApp: info.currentGame == desktopApp.id,
+                width: dims.width,
+                height: dims.height,
+                fps: currentStreamFps,
+                localAudioPlayMode: localAudioPlayMode,
+                riKeyHex: riKeyHex,
+                riKeyId: riKeyId
+            )
+
+            if userCancelled { return }
+            try await startMoonlight(
+                address: connectIp,
+                appVersion: info.appVersion,
+                gfeVersion: info.gfeVersion,
+                rtspUrl: rtspUrl,
+                width: dims.width,
+                height: dims.height,
+                fps: currentStreamFps,
+                bitrateKbps: currentBitrateKbps,
+                preferHevc: store.settings.preferHevc,
+                isRemote: isRemote,
+                riKey: riKeyBytes,
+                riIv: riIvBytes
+            )
+
+            lease.markLive()
+            startStatsLoop()
+            await refreshPrivacyAndDisplays()
+            phase = .streaming
+        } catch {
+            if userCancelled {
+                phase = .idle
+                return
+            }
+            cleanupConnectionOnly()
+            if allowReconnect && record.paired && error.localizedDescription.contains("逾時") {
+                phase = .failed(error.localizedDescription)
+            } else {
+                phase = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func cleanupConnectionOnly() {
+        statsTimer?.invalidate()
+        statsTimer = nil
+        let lease = controlLease
+        controlLease = nil
+        DispatchQueue.global().async { lease?.stop(ended: false) }
+        fl_ml_stop()
+        audioEngine.stop()
+        videoLayer.reset()
+        wanClient?.close()
+        wanClient = nil
+        wssBridge?.stop()
+        wssBridge = nil
+    }
+
+    private func startMoonlight(address: String,
+                                appVersion: String,
+                                gfeVersion: String,
+                                rtspUrl: String,
+                                width: Int,
+                                height: Int,
+                                fps: Int,
+                                bitrateKbps: Int,
+                                preferHevc: Bool,
+                                isRemote: Bool,
+                                riKey: [UInt8],
+                                riIv: [UInt8]) async throws {
+        Self.currentInstance = self
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            var resumed = false
+            let resumeOnce: (Result<Void, Error>) -> Void = { result in
+                DispatchQueue.main.async {
+                    guard !resumed else { return }
+                    resumed = true
+                    cont.resume(with: result)
+                }
+            }
+
+            videoLayer.onFirstFrame = {
+                resumeOnce(.success(()))
+            }
+
+            var cbs = fl_ml_callbacks()
+            cbs.on_stage = { state, stageName, errCode, _ in
+                guard let mgr = StreamSessionManager.currentInstance else { return }
+                let stage = stageName.map { String(cString: $0) } ?? ""
+                if state == 2 {
+                    resumeOnce(.failure(WanRouteError.failed("串流階段失敗（\(stage)：\(errCode)）")))
+                } else if state == 3 {
+                    resumeOnce(.success(()))
+                } else if state == 4 {
+                    Task { @MainActor in
+                        mgr.handleUnexpectedTermination(code: Int(errCode))
+                    }
+                }
+            }
+            cbs.on_video_setup = { fmt, w, h, f, _ in
+                StreamSessionManager.currentInstance?.videoLayer.configure(videoFormat: fmt, width: w, height: h, fps: f)
+            }
+            cbs.on_video_frame = { bytes, len, frameType, _, _ in
+                guard let mgr = StreamSessionManager.currentInstance, let bytes else { return -1 }
+                return mgr.videoLayer.submitAnnexB(bytes: bytes, length: Int(len), frameType: frameType)
+            }
+            cbs.on_audio_setup = { sr, ch, _, _ in
+                StreamSessionManager.currentInstance?.audioEngine.configure(sampleRate: sr, channels: ch)
+            }
+            cbs.on_audio_pcm = { pcm, frames, ch, _ in
+                guard let mgr = StreamSessionManager.currentInstance, let pcm else { return }
+                mgr.audioEngine.enqueuePCM(samples: pcm, frameCount: Int(frames), channels: Int(ch))
+            }
+            cbs.on_setting = { kind, reqId, status, value, _ in
+                Task { @MainActor in
+                    guard let mgr = StreamSessionManager.currentInstance else { return }
+                    if let cb = mgr.pendingSettingCallbacks.removeValue(forKey: reqId) {
+                        cb(status, value)
+                    }
+                    if status == 0 {
+                        switch kind {
+                        case 0: mgr.currentBitrateKbps = Int(value)
+                        case 1: mgr.currentStreamFps = Int(value)
+                        default: break
+                        }
+                    }
+                }
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rc = riKey.withUnsafeBufferPointer { kPtr in
+                    riIv.withUnsafeBufferPointer { ivPtr in
+                        fl_ml_start(
+                            address,
+                            appVersion,
+                            gfeVersion.isEmpty ? nil : gfeVersion,
+                            rtspUrl,
+                            Int32(width),
+                            Int32(height),
+                            Int32(fps),
+                            Int32(bitrateKbps),
+                            preferHevc ? 1 : 0,
+                            isRemote ? 1 : 0,
+                            kPtr.baseAddress,
+                            ivPtr.baseAddress,
+                            &cbs
+                        )
+                    }
+                }
+                if rc != 0 {
+                    resumeOnce(.failure(WanRouteError.failed("無法啟動 Moonlight 串流引擎（碼 \(rc)）")))
+                }
+            }
+        }
+    }
+
+    private func handleUnexpectedTermination(code: Int) {
+        guard !userCancelled, case .streaming = phase, let host = activeHost else { return }
+        cleanupConnectionOnly()
+        phase = .reconnecting("連線中斷（\(code)），正在自動重連…")
+        Task {
+            let deadline = Date().addingTimeInterval(15)
+            while Date() < deadline && !userCancelled {
+                await runConnectFlow(host: host, allowReconnect: false)
+                if case .streaming = phase { return }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            if !userCancelled && phase != .streaming {
+                phase = .failed("網路連線已中斷，自動重連逾時。")
+            }
+        }
+    }
+
+    private func startStatsLoop() {
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var rtt: UInt32 = 0
+                var variance: UInt32 = 0
+                if fl_ml_get_rtt_ms(&rtt, &variance) == 0 {
+                    self.rttMs = Int(rtt)
+                }
+                self.currentFps = self.videoLayer.currentFps()
+            }
+        }
+    }
+
+    // MARK: - Live Controls & Host Features
+
+    func applyLiveBitrate(_ kbps: Int) {
+        let id = nextReqId()
+        _ = fl_ml_send_bitrate(id, UInt32(kbps))
+        currentBitrateKbps = kbps
+        store.settings.bitrateKbps = kbps
+        store.saveSettings()
+    }
+
+    func applyLiveFps(_ fps: Int) {
+        let id = nextReqId()
+        _ = fl_ml_send_fps(id, UInt32(fps))
+        currentStreamFps = fps
+        store.settings.fps = fps
+        store.saveSettings()
+    }
+
+    func applyLiveResolution(_ preset: ResolutionPreset) {
+        let dims = preset.dimensions(screenBounds: UIScreen.main.bounds.size)
+        let id = nextReqId()
+        _ = fl_ml_send_resolution(id, UInt32(dims.width), UInt32(dims.height))
+        currentResolution = preset
+        store.settings.resolution = preset
+        store.saveSettings()
+    }
+
+    func applySystemCursor(visible: Bool) {
+        let id = nextReqId()
+        _ = fl_ml_send_cursor(id, visible ? 1 : 2)
+        store.settings.showSystemCursor = visible
+        store.saveSettings()
+    }
+
+    func setAudioRoute(_ route: AudioRouteMode) {
+        store.settings.audioRoute = route
+        store.saveSettings()
+        audioEngine.setLocalMuted(route == .pcOnly)
+        controlLease?.updateAudio(route: route, after: store.settings.audioAfter)
+    }
+
+    func refreshPrivacyAndDisplays() async {
+        guard let lease = controlLease else { return }
+        let p = await lease.queryPrivacy()
+        privacyState = p.0
+        privacyReason = p.1
+        let d = await lease.listDisplays()
+        if d.status == "ok" {
+            displays = d.displays
+            displayNotice = ""
+        } else if d.status == "private" {
+            displays = []
+            displayNotice = "防窺模式使用虛擬顯示器，關閉防窺後可切換實體螢幕。"
+        } else if d.status == "legacy" {
+            displays = []
+            displayNotice = "Windows 端版本不支援多螢幕切換。"
+        } else {
+            displayNotice = "暫時無法讀取顯示器清單。"
+        }
+    }
+
+    func togglePrivacy(_ enable: Bool) {
+        privacyState = .preparing
+        Task {
+            guard let lease = controlLease else { return }
+            let res = await lease.setPrivacy(enabled: enable)
+            privacyState = res.0
+            privacyReason = res.1
+            await refreshPrivacyAndDisplays()
+        }
+    }
+
+    func selectDisplay(id: String) {
+        Task {
+            guard let lease = controlLease else { return }
+            let d = await lease.selectDisplay(id: id)
+            if d.status == "ok" {
+                displays = d.displays
+            }
+        }
+    }
+
+    private func nextReqId() -> UInt32 {
+        settingReqId &+= 1
+        if settingReqId == 0 { settingReqId = 1 }
+        return settingReqId
+    }
+}
