@@ -89,7 +89,7 @@ int fl_crypto_cert_sha256_pem(const char *cert_pem, char *out_fp_hex) {
         bytes_to_hex(digest, 32, out_fp_hex);
     }
     mbedtls_x509_crt_free(&crt);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 int fl_crypto_cert_pem_to_der(const char *cert_pem, uint8_t *out_der, size_t max_der, size_t *out_len) {
@@ -106,7 +106,7 @@ int fl_crypto_cert_pem_to_der(const char *cert_pem, uint8_t *out_der, size_t max
         }
     }
     mbedtls_x509_crt_free(&crt);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 int fl_crypto_cert_signature(const char *cert_pem, uint8_t *out_sig, size_t max_sig, size_t *out_len) {
@@ -123,7 +123,7 @@ int fl_crypto_cert_signature(const char *cert_pem, uint8_t *out_sig, size_t max_
         }
     }
     mbedtls_x509_crt_free(&crt);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 int fl_crypto_ensure_identity(const char *cert_pem_path, const char *key_pem_path, char *out_fp_hex) {
@@ -180,7 +180,7 @@ int fl_crypto_ensure_identity(const char *cert_pem_path, const char *key_pem_pat
     mbedtls_pk_free(&key);
     mbedtls_ctr_drbg_free(&ctr_drbg);
     mbedtls_entropy_free(&entropy);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 int fl_crypto_rsa_sign_sha256(const char *key_pem, const uint8_t *data, size_t data_len,
@@ -206,7 +206,7 @@ int fl_crypto_rsa_sign_sha256(const char *key_pem, const uint8_t *data, size_t d
     mbedtls_pk_free(&key);
     mbedtls_ctr_drbg_free(&ctr_drbg);
     mbedtls_entropy_free(&entropy);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 int fl_crypto_rsa_verify_sha256(const char *cert_pem, const uint8_t *data, size_t data_len,
@@ -221,7 +221,7 @@ int fl_crypto_rsa_verify_sha256(const char *cert_pem, const uint8_t *data, size_
         rc = mbedtls_pk_verify(&crt.pk, MBEDTLS_MD_SHA256, hash, sizeof(hash), sig, sig_len);
     }
     mbedtls_x509_crt_free(&crt);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 void fl_moonlight_derive_aes_key(const uint8_t *salt16, const char *pin_utf8, uint8_t *out_key16) {
@@ -244,7 +244,7 @@ int fl_aes_ecb_encrypt(const uint8_t *key16, const uint8_t *in_bytes, uint8_t *o
         rc = mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_ENCRYPT, in_bytes + off, out_bytes + off);
     }
     mbedtls_aes_free(&ctx);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 int fl_aes_ecb_decrypt(const uint8_t *key16, const uint8_t *in_bytes, uint8_t *out_bytes, size_t len) {
@@ -256,19 +256,12 @@ int fl_aes_ecb_decrypt(const uint8_t *key16, const uint8_t *in_bytes, uint8_t *o
         rc = mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_DECRYPT, in_bytes + off, out_bytes + off);
     }
     mbedtls_aes_free(&ctx);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 void fl_sha256(const uint8_t *data, size_t len, uint8_t *out32) {
     mbedtls_sha256(data, len, out32, 0);
 }
-
-typedef struct {
-    const char *expected_sha256_hex;
-    char *out_peer_pem;
-    size_t max_peer_pem;
-    int matched;
-} pin_verify_ctx;
 
 static int der_to_pem_cert(const uint8_t *der, size_t der_len, char *out_pem, size_t max_pem) {
     size_t olen = 0;
@@ -276,33 +269,6 @@ static int der_to_pem_cert(const uint8_t *der, size_t der_len, char *out_pem, si
                                     "-----END CERTIFICATE-----\n",
                                     der, der_len,
                                     (unsigned char *)out_pem, max_pem, &olen);
-}
-
-static int pin_verify_cb(void *data, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
-    pin_verify_ctx *ctx = (pin_verify_ctx *)data;
-    if (depth == 0) {
-        uint8_t digest[32];
-        char hex[65];
-        mbedtls_sha256(crt->raw.p, crt->raw.len, digest, 0);
-        bytes_to_hex(digest, 32, hex);
-        if (ctx->out_peer_pem && ctx->max_peer_pem > 0) {
-            der_to_pem_cert(crt->raw.p, crt->raw.len, ctx->out_peer_pem, ctx->max_peer_pem);
-        }
-        if (ctx->expected_sha256_hex && ctx->expected_sha256_hex[0] != '\0') {
-            if (strcasecmp(hex, ctx->expected_sha256_hex) == 0) {
-                ctx->matched = 1;
-                *flags = 0;
-            } else {
-                *flags |= MBEDTLS_X509_BADCERT_OTHER;
-            }
-        } else {
-            ctx->matched = 1;
-            *flags = 0;
-        }
-    } else {
-        *flags = 0;
-    }
-    return 0;
 }
 
 static int connect_tcp_timeout(const char *host, int port, int timeout_ms) {
@@ -406,7 +372,6 @@ int fl_tls_exchange(const char *host,
     if (rc == 0) rc = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
                                                   MBEDTLS_SSL_TRANSPORT_STREAM,
                                                   MBEDTLS_SSL_PRESET_DEFAULT);
-    pin_verify_ctx vctx = { expected_server_sha256_hex, out_peer_cert_pem, max_peer_cert_pem, 0 };
     int use_pin = (expected_server_sha256_hex && expected_server_sha256_hex[0] != '\0') || !(ca_pem && ca_pem[0] != '\0');
     if (rc == 0) {
         mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &ctr_drbg);
@@ -418,8 +383,9 @@ int fl_tls_exchange(const char *host,
                 mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
             }
         } else {
-            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-            mbedtls_ssl_conf_verify(&conf, pin_verify_cb, &vctx);
+            // Use OPTIONAL so mbedTLS 3.x does not fail with MBEDTLS_ERR_SSL_CA_CHAIN_REQUIRED;
+            // we strictly verify the peer leaf certificate SHA-256 fingerprint immediately after handshake.
+            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
         }
     }
     if (rc == 0 && client_cert_pem && client_key_pem &&
@@ -437,8 +403,23 @@ int fl_tls_exchange(const char *host,
             if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) break;
         }
     }
-    if (rc == 0 && use_pin && !vctx.matched) {
-        rc = -3;
+    if (rc == 0 && use_pin) {
+        const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&ssl);
+        if (!peer) {
+            rc = -3;
+        } else {
+            uint8_t digest[32];
+            char hex[65];
+            mbedtls_sha256(peer->raw.p, peer->raw.len, digest, 0);
+            bytes_to_hex(digest, 32, hex);
+            if (out_peer_cert_pem && max_peer_cert_pem > 0) {
+                der_to_pem_cert(peer->raw.p, peer->raw.len, out_peer_cert_pem, max_peer_cert_pem);
+            }
+            if (expected_server_sha256_hex && expected_server_sha256_hex[0] != '\0' &&
+                strcasecmp(hex, expected_server_sha256_hex) != 0) {
+                rc = -4;
+            }
+        }
     }
 
     size_t sent = 0;
@@ -484,5 +465,5 @@ int fl_tls_exchange(const char *host,
     mbedtls_ctr_drbg_free(&ctr_drbg);
     mbedtls_entropy_free(&entropy);
     mbedtls_net_free(&server_fd);
-    return rc == 0 ? 0 : -1;
+    return rc;
 }

@@ -229,7 +229,8 @@ final class FlashLinkPairingClient {
             guard rc == 0,
                   let reply = String(bytes: replyBuf[0..<replyLen], encoding: .utf8),
                   reply == "OK\n" else {
-                throw PairingError.rejected("電腦未接受配對請求，請確認兩端位於同一區域網路並稍後重試。")
+                let rawReply = String(bytes: replyBuf[0..<replyLen], encoding: .utf8) ?? ""
+                throw PairingError.rejected("電腦未接受配對請求（碼 \(rc) \(rawReply.trimmingCharacters(in: .whitespacesAndNewlines))），請確認兩端位於同一區域網路並稍後重試。")
             }
             return String(cString: peerPemBuf)
         }.value
