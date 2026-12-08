@@ -3,10 +3,12 @@
 #include "Limelight.h"
 
 #include <opus_multistream.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static fl_ml_callbacks g_cb = {0};
+static char g_last_error[256] = {0};
 static uint8_t *g_video_buf = NULL;
 static size_t g_video_buf_cap = 0;
 
@@ -138,7 +140,9 @@ static void cl_stage_complete(int stage) {
 }
 
 static void cl_stage_failed(int stage, int errorCode) {
-    if (g_cb.on_stage) g_cb.on_stage(2, LiGetStageName(stage), errorCode, g_cb.ctx);
+    const char *name = LiGetStageName(stage);
+    snprintf(g_last_error, sizeof(g_last_error), "%s (err %d)", name ? name : "unknown", errorCode);
+    if (g_cb.on_stage) g_cb.on_stage(2, name, errorCode, g_cb.ctx);
 }
 
 static void cl_connection_started(void) {
@@ -179,6 +183,7 @@ int fl_ml_start(const char *address,
                 const char *server_info_app_version,
                 const char *gfe_version,
                 const char *rtsp_session_url,
+                int server_codec_mode_support,
                 int width,
                 int height,
                 int fps,
@@ -190,6 +195,7 @@ int fl_ml_start(const char *address,
                 const fl_ml_callbacks *callbacks) {
     if (!address || !ri_key16 || !ri_iv16 || !callbacks) return -1;
     g_cb = *callbacks;
+    g_last_error[0] = '\0';
 
     SERVER_INFORMATION serverInfo;
     LiInitializeServerInformation(&serverInfo);
@@ -197,6 +203,9 @@ int fl_ml_start(const char *address,
     serverInfo.serverInfoAppVersion = server_info_app_version ? server_info_app_version : "7.1.431.-1";
     serverInfo.serverInfoGfeVersion = gfe_version;
     serverInfo.rtspSessionUrl = rtsp_session_url;
+    serverInfo.serverCodecModeSupport = server_codec_mode_support != 0
+        ? server_codec_mode_support
+        : (SCM_H264 | SCM_HEVC);
 
     STREAM_CONFIGURATION streamConfig;
     LiInitializeStreamConfiguration(&streamConfig);
@@ -247,6 +256,10 @@ int fl_ml_start(const char *address,
     arCallbacks.capabilities = CAPABILITY_DIRECT_SUBMIT;
 
     return LiStartConnection(&serverInfo, &streamConfig, &clCallbacks, &drCallbacks, &arCallbacks, NULL, 0, NULL, 0);
+}
+
+const char *fl_ml_last_error(void) {
+    return g_last_error;
 }
 
 void fl_ml_stop(void) {

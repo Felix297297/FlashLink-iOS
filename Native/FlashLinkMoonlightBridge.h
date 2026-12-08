@@ -34,6 +34,7 @@ int fl_ml_start(const char *address,
                 const char *server_info_app_version,
                 const char *gfe_version,
                 const char *rtsp_session_url,
+                int server_codec_mode_support,
                 int width,
                 int height,
                 int fps,
@@ -43,6 +44,8 @@ int fl_ml_start(const char *address,
                 const uint8_t *ri_key16,
                 const uint8_t *ri_iv16,
                 const fl_ml_callbacks *callbacks);
+
+const char *fl_ml_last_error(void);
 
 void fl_ml_stop(void);
 void fl_ml_interrupt(void);

@@ -268,12 +268,21 @@ final class StreamSessionManager: ObservableObject {
                 riKeyId: riKeyId
             )
 
+            let effectiveRtspUrl: String
+            if connectIp == "127.0.0.1", var comps = URLComponents(string: rtspUrl) {
+                comps.host = "127.0.0.1"
+                effectiveRtspUrl = comps.string ?? rtspUrl
+            } else {
+                effectiveRtspUrl = rtspUrl
+            }
+
             if userCancelled { return }
             try await startMoonlight(
                 address: connectIp,
                 appVersion: info.appVersion,
                 gfeVersion: info.gfeVersion,
-                rtspUrl: rtspUrl,
+                rtspUrl: effectiveRtspUrl,
+                serverCodecModeSupport: info.codecSupport,
                 width: dims.width,
                 height: dims.height,
                 fps: currentStreamFps,
@@ -321,6 +330,7 @@ final class StreamSessionManager: ObservableObject {
                                 appVersion: String,
                                 gfeVersion: String,
                                 rtspUrl: String,
+                                serverCodecModeSupport: Int,
                                 width: Int,
                                 height: Int,
                                 fps: Int,
@@ -403,6 +413,7 @@ final class StreamSessionManager: ObservableObject {
                             appVersion,
                             gfeVersion.isEmpty ? nil : gfeVersion,
                             rtspUrl,
+                            Int32(serverCodecModeSupport),
                             Int32(width),
                             Int32(height),
                             Int32(fps),
@@ -416,7 +427,9 @@ final class StreamSessionManager: ObservableObject {
                     }
                 }
                 if rc != 0 {
-                    resumeOnce(.failure(WanRouteError.failed("無法啟動 Moonlight 串流引擎（碼 \(rc)）")))
+                    let detail = fl_ml_last_error().map { String(cString: $0) } ?? ""
+                    let suffix = detail.isEmpty ? "碼 \(rc)" : "\(detail)"
+                    resumeOnce(.failure(WanRouteError.failed("無法啟動 Moonlight 串流引擎（\(suffix)）")))
                 }
             }
         }
