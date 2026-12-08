@@ -39,6 +39,7 @@ final class StreamSessionManager: ObservableObject {
     private var userCancelled = false
     private var settingReqId: UInt32 = 1
     private var pendingSettingCallbacks: [UInt32: (UInt32, UInt32) -> Void] = [:]
+    private var connectResume: ((Result<Void, Error>) -> Void)?
 
     private static weak var currentInstance: StreamSessionManager?
 
@@ -240,7 +241,7 @@ final class StreamSessionManager: ObservableObject {
             let audioCaps = await lease.queryAudioCapability()
             let managedAudio = audioCaps >= 2
             lease.startHeartbeat(managedAudio: managedAudio)
-            audioEngine.setLocalMuted(store.settings.audioRoute == .pcOnly)
+            audioEngine.setLocalMuted(store.settings.audioRoute == .host)
 
             // Launch Desktop
             phase = .connecting("正在啟動 Windows 桌面串流…")
@@ -336,9 +337,11 @@ final class StreamSessionManager: ObservableObject {
                 DispatchQueue.main.async {
                     guard !resumed else { return }
                     resumed = true
+                    self.connectResume = nil
                     cont.resume(with: result)
                 }
             }
+            self.connectResume = resumeOnce
 
             videoLayer.onFirstFrame = {
                 resumeOnce(.success(()))
@@ -349,9 +352,13 @@ final class StreamSessionManager: ObservableObject {
                 guard let mgr = StreamSessionManager.currentInstance else { return }
                 let stage = stageName.map { String(cString: $0) } ?? ""
                 if state == 2 {
-                    resumeOnce(.failure(WanRouteError.failed("串流階段失敗（\(stage)：\(errCode)）")))
+                    Task { @MainActor in
+                        mgr.connectResume?(.failure(WanRouteError.failed("串流階段失敗（\(stage)：\(errCode)）")))
+                    }
                 } else if state == 3 {
-                    resumeOnce(.success(()))
+                    Task { @MainActor in
+                        mgr.connectResume?(.success(()))
+                    }
                 } else if state == 4 {
                     Task { @MainActor in
                         mgr.handleUnexpectedTermination(code: Int(errCode))
@@ -484,7 +491,7 @@ final class StreamSessionManager: ObservableObject {
     func setAudioRoute(_ route: AudioRouteMode) {
         store.settings.audioRoute = route
         store.saveSettings()
-        audioEngine.setLocalMuted(route == .pcOnly)
+        audioEngine.setLocalMuted(route == .host)
         controlLease?.updateAudio(route: route, after: store.settings.audioAfter)
     }
 
