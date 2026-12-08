@@ -37,13 +37,14 @@ final class HostStore: ObservableObject {
             clientKeyPem = (try? String(contentsOf: clientKeyURL, encoding: .utf8)) ?? ""
         }
 
-        if let savedUid = try? String(contentsOf: uidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+        let uidPath = appSupportDir.appendingPathComponent("uniqueid.txt")
+        if let savedUid = try? String(contentsOf: uidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
            savedUid.count == 16 {
             uniqueId = savedUid
         } else {
             let randomHex = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
             uniqueId = String(randomHex)
-            try? uniqueId.write(to: uidFile, atomically: true, encoding: .utf8)
+            try? uniqueId.write(to: uidPath, atomically: true, encoding: .utf8)
         }
 
         loadAll()
