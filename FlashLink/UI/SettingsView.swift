@@ -66,15 +66,6 @@ struct SettingsView: View {
                     Toggle("直接觸控時顯示滑鼠指標", isOn: $store.settings.showSystemCursor)
                 }
 
-                Section("外觀主題") {
-                    Picker("主題色", selection: $store.settings.theme) {
-                        ForEach(ThemePreset.allCases) { t in
-                            Text(t.label).tag(t)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
                 Section("本機身份憑證") {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Client SHA-256 指紋")

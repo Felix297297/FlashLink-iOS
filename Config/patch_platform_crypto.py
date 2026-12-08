@@ -53,6 +53,35 @@ DECRYPT_FASTPATH = """
         }
         return rc == 0;
     }
+    if (algorithm == ALGORITHM_AES_CBC && (flags & CIPHER_FLAG_RESET_IV) && (flags & CIPHER_FLAG_FINISH)) {
+        if (inputDataLength <= 0 || (inputDataLength % 16) != 0 || ivLength < 16) {
+            return false;
+        }
+        mbedtls_aes_context aes;
+        mbedtls_aes_init(&aes);
+        unsigned char ivCopy[16];
+        memcpy(ivCopy, iv, 16);
+        int rc = mbedtls_aes_setkey_dec(&aes, key, (unsigned int)(keyLength * 8));
+        if (rc == 0) {
+            rc = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, (size_t)inputDataLength, ivCopy, inputData, outputData);
+        }
+        mbedtls_aes_free(&aes);
+        if (rc != 0) {
+            return false;
+        }
+        int outLen = inputDataLength;
+        if (flags & CIPHER_FLAG_PAD_TO_BLOCK_SIZE) {
+            unsigned char pad = outputData[outLen - 1];
+            if (pad == 0 || pad > 16 || pad > outLen) {
+                return false;
+            }
+            outLen -= pad;
+        }
+        if (outputDataLength != NULL) {
+            *outputDataLength = outLen;
+        }
+        return true;
+    }
 """
 
 
@@ -74,7 +103,7 @@ def main() -> int:
     if "mbedtls_gcm_auth_decrypt" in src:
         print("PlatformCrypto.c already patched.")
         return 0
-    src = "#include <mbedtls/gcm.h>\n" + src
+    src = "#include <mbedtls/gcm.h>\n#include <mbedtls/aes.h>\n" + src
     src = inject_after_signature(src, "PltEncryptMessage", ENCRYPT_FASTPATH)
     src = inject_after_signature(src, "PltDecryptMessage", DECRYPT_FASTPATH)
     target.write_text(src, encoding="utf-8")
