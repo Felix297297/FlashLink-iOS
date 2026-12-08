@@ -118,13 +118,16 @@ static void aud_cleanup(void) {
 }
 
 static void aud_decode(char *sampleData, int sampleLength) {
-    if (!g_opus || !g_pcm_buf || !sampleData || sampleLength <= 0) return;
+    if (!g_opus || !g_pcm_buf) return;
+    int maxFrames = (sampleData == NULL || sampleLength <= 0)
+        ? g_opus_samples_per_frame
+        : g_opus_samples_per_frame * 4;
     int frames = opus_multistream_decode(
         g_opus,
-        (const unsigned char *)sampleData,
-        sampleLength,
+        sampleData ? (const unsigned char *)sampleData : NULL,
+        sampleData ? sampleLength : 0,
         g_pcm_buf,
-        g_opus_samples_per_frame * 4,
+        maxFrames,
         0);
     if (frames > 0 && g_cb.on_audio_pcm) {
         g_cb.on_audio_pcm(g_pcm_buf, frames, g_opus_channels, g_cb.ctx);
