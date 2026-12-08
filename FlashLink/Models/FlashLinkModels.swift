@@ -61,11 +61,79 @@ struct HostRecord: Codable, Identifiable, Equatable {
     var turn: TurnConfig = TurnConfig()
     var lastRouteLabel: String = ""
     var isOnlineOnLan: Bool = false
+    var fileTransferPort: Int = 47995
+    var fileTransferToken: String = ""
 
     enum CodingKeys: String, CodingKey {
         case id, name, uuid, lanAddress, directAddress, basePort, directPort
         case wssTunnelUrl, wssAccessToken, remoteMode, paired, serverCertPem
         case customSignalJson, useCustomSignal, turn, lastRouteLabel
+        case fileTransferPort, fileTransferToken
+    }
+
+    init(
+        id: String,
+        name: String,
+        uuid: String = "",
+        lanAddress: String = "",
+        directAddress: String = "",
+        basePort: Int = 47989,
+        directPort: Int = 47989,
+        wssTunnelUrl: String = "",
+        wssAccessToken: String = "",
+        remoteMode: RemoteConnectionMode = .autoLanThenWan,
+        paired: Bool = false,
+        serverCertPem: String = "",
+        customSignalJson: String = "",
+        useCustomSignal: Bool = false,
+        turn: TurnConfig = TurnConfig(),
+        lastRouteLabel: String = "",
+        isOnlineOnLan: Bool = false,
+        fileTransferPort: Int = 47995,
+        fileTransferToken: String = ""
+    ) {
+        self.id = id
+        self.name = name
+        self.uuid = uuid
+        self.lanAddress = lanAddress
+        self.directAddress = directAddress
+        self.basePort = basePort
+        self.directPort = directPort
+        self.wssTunnelUrl = wssTunnelUrl
+        self.wssAccessToken = wssAccessToken
+        self.remoteMode = remoteMode
+        self.paired = paired
+        self.serverCertPem = serverCertPem
+        self.customSignalJson = customSignalJson
+        self.useCustomSignal = useCustomSignal
+        self.turn = turn
+        self.lastRouteLabel = lastRouteLabel
+        self.isOnlineOnLan = isOnlineOnLan
+        self.fileTransferPort = fileTransferPort
+        self.fileTransferToken = fileTransferToken
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        uuid = try c.decodeIfPresent(String.self, forKey: .uuid) ?? ""
+        lanAddress = try c.decodeIfPresent(String.self, forKey: .lanAddress) ?? ""
+        directAddress = try c.decodeIfPresent(String.self, forKey: .directAddress) ?? ""
+        basePort = try c.decodeIfPresent(Int.self, forKey: .basePort) ?? 47989
+        directPort = try c.decodeIfPresent(Int.self, forKey: .directPort) ?? 47989
+        wssTunnelUrl = try c.decodeIfPresent(String.self, forKey: .wssTunnelUrl) ?? ""
+        wssAccessToken = try c.decodeIfPresent(String.self, forKey: .wssAccessToken) ?? ""
+        remoteMode = try c.decodeIfPresent(RemoteConnectionMode.self, forKey: .remoteMode) ?? .autoLanThenWan
+        paired = try c.decodeIfPresent(Bool.self, forKey: .paired) ?? false
+        serverCertPem = try c.decodeIfPresent(String.self, forKey: .serverCertPem) ?? ""
+        customSignalJson = try c.decodeIfPresent(String.self, forKey: .customSignalJson) ?? ""
+        useCustomSignal = try c.decodeIfPresent(Bool.self, forKey: .useCustomSignal) ?? false
+        turn = try c.decodeIfPresent(TurnConfig.self, forKey: .turn) ?? TurnConfig()
+        lastRouteLabel = try c.decodeIfPresent(String.self, forKey: .lastRouteLabel) ?? ""
+        isOnlineOnLan = false
+        fileTransferPort = try c.decodeIfPresent(Int.self, forKey: .fileTransferPort) ?? 47995
+        fileTransferToken = try c.decodeIfPresent(String.self, forKey: .fileTransferToken) ?? ""
     }
 }
 

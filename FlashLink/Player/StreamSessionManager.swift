@@ -43,7 +43,7 @@ final class StreamSessionManager: ObservableObject {
     let audioEngine = AudioPlayerEngine()
 
     private let store = HostStore.shared
-    private var activeHost: HostRecord?
+    private(set) var activeHost: HostRecord?
     private var activeConnectIp: String = ""
     private var activeBasePort: Int = 47989
     private var wanClient: WanRouteClient?

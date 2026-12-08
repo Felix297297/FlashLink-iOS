@@ -26,6 +26,7 @@ struct StreamPlayerScreen: View {
     @State private var newShortcutAlt = false
     @State private var newShortcutShift = false
     @State private var showAddGame = false
+    @State private var showFileTransfer = false
     @State private var newGameName = ""
     @State private var newGameKind: GameLauncherKind = .steamAppId
     @State private var newGameTarget = ""
@@ -109,6 +110,11 @@ struct StreamPlayerScreen: View {
         }
         .sheet(isPresented: $showAddGame) {
             addGameSheet
+        }
+        .sheet(isPresented: $showFileTransfer) {
+            if let activeHost = session.activeHost ?? store.hosts.first(where: { $0.paired }) {
+                FileTransferView(host: activeHost)
+            }
         }
     }
 
@@ -276,6 +282,19 @@ struct StreamPlayerScreen: View {
                 ) {
                     showControlCenter = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showTextInput = true }
+                }
+
+                gridTile(
+                    icon: "arrow.left.arrow.right.circle.fill",
+                    title: "檔案傳輸",
+                    subtitle: "手機 ⇄ 電腦互傳",
+                    tint: Color.cyan,
+                    active: false
+                ) {
+                    showControlCenter = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        showFileTransfer = true
+                    }
                 }
 
                 gridTile(

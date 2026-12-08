@@ -44,4 +44,5 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: Security.framework
       - sdk: UIKit.framework
+      - sdk: PhotosUI.framework
       - sdk: Foundation.framework

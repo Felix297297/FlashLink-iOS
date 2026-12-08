@@ -14,6 +14,7 @@ struct DeviceListView: View {
     @State private var wssUrlInput = ""
     @State private var wssTokenInput = ""
     @State private var selectedHostForDetail: HostRecord?
+    @State private var selectedHostForFiles: HostRecord?
 
     @State private var showAddGame = false
     @State private var newGameName = ""
@@ -131,6 +132,9 @@ struct DeviceListView: View {
             .sheet(item: $selectedHostForDetail) { host in
                 HostDetailView(session: session, host: host)
             }
+            .sheet(item: $selectedHostForFiles) { host in
+                FileTransferView(host: host)
+            }
             .sheet(isPresented: $showManualAdd) {
                 manualAddSheet
             }
@@ -218,6 +222,23 @@ struct DeviceListView: View {
                         .lineLimit(1)
                 }
                 Spacer()
+                if host.paired {
+                    Button {
+                        selectedHostForFiles = host
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.left.arrow.right")
+                            Text("傳檔案")
+                        }
+                        .font(.subheadline.bold())
+                        .foregroundColor(accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(accent.opacity(0.14))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Button {
                     session.connect(host: host)
                 } label: {
