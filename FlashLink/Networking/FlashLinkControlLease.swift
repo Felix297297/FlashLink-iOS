@@ -2,7 +2,7 @@
 import AVFoundation
 import Foundation
 
-final class FlashLinkControlLease {
+final class FlashLinkControlLease: @unchecked Sendable {
     private let host: String
     private let basePort: Int
     private let serverCertSha256: String

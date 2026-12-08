@@ -134,7 +134,7 @@ final class StreamSessionManager: ObservableObject {
                 let wan = WanRouteClient(hostRecord: record, store: store)
                 wanClient = wan
                 let ep = try await wan.open { [weak self] msg in
-                    self?.phase = .connecting(msg)
+                    Task { @MainActor in self?.phase = .connecting(msg) }
                 }
                 connectIp = ep.host
                 connectPort = ep.basePort
@@ -206,7 +206,7 @@ final class StreamSessionManager: ObservableObject {
                 phase = .connecting("正在向電腦發送加密授權請求…")
                 let pairing = FlashLinkPairingClient(host: connectIp, basePort: connectPort, targetCertSha256: record.id, store: store)
                 let pairedResult = try await pairing.pair { [weak self] code in
-                    self?.phase = .pairing(code: code)
+                    Task { @MainActor in self?.phase = .pairing(code: code) }
                 }
                 record.paired = true
                 record.serverCertPem = pairedResult.serverCertPem

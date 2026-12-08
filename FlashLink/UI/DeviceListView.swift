@@ -79,7 +79,7 @@ struct DeviceListView: View {
                 }
             }
             .sheet(item: $selectedHostForDetail) { host in
-                HostDetailView(host: host, session: session)
+                HostDetailView(session: session, host: host)
             }
             .sheet(isPresented: $showManualAdd) {
                 manualAddSheet
