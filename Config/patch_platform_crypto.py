@@ -53,6 +53,47 @@ DECRYPT_FASTPATH = """
         }
         return rc == 0;
     }
+    if (algorithm == ALGORITHM_AES_CBC && (flags & CIPHER_FLAG_RESET_IV) && (flags & CIPHER_FLAG_FINISH)) {
+        if (inputDataLength <= 0 || (inputDataLength % 16) != 0 || ivLength < 16) {
+            return false;
+        }
+        mbedtls_aes_context aes;
+        mbedtls_aes_init(&aes);
+        unsigned char ivCopy[16];
+        memcpy(ivCopy, iv, 16);
+        int rc = mbedtls_aes_setkey_dec(&aes, key, (unsigned int)(keyLength * 8));
+        if (rc == 0) {
+            rc = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, (size_t)inputDataLength, ivCopy, inputData, outputData);
+        }
+        mbedtls_aes_free(&aes);
+        if (rc != 0) {
+            return false;
+        }
+        int outLen = inputDataLength;
+        unsigned char pad = outputData[outLen - 1];
+        int validPkcs7 = (pad >= 1 && pad <= 16 && pad <= outLen);
+        if (validPkcs7) {
+            for (int i = 0; i < pad; i++) {
+                if (outputData[outLen - 1 - i] != pad) {
+                    validPkcs7 = 0;
+                    break;
+                }
+            }
+        }
+        if (flags & CIPHER_FLAG_PAD_TO_BLOCK_SIZE) {
+            if (!validPkcs7) {
+                return false;
+            }
+            outLen -= pad;
+        } else if (validPkcs7) {
+            // Sunshine always PKCS#7 pads AES-CBC audio packets (OpenSSL unpads by default on EVP_DecryptFinal)
+            outLen -= pad;
+        }
+        if (outputDataLength != NULL) {
+            *outputDataLength = outLen;
+        }
+        return true;
+    }
 """
 
 

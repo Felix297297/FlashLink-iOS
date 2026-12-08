@@ -63,7 +63,7 @@ final class AudioPlayerEngine: @unchecked Sendable {
             // Use .playback (never .playAndRecord) so AirPods/Bluetooth stay in full high-quality A2DP stereo
             try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setPreferredSampleRate(sampleRate)
-            try session.setPreferredIOBufferDuration(0.010)
+            try session.setPreferredIOBufferDuration(0.005)
             try session.setActive(true)
         } catch {
             // Continue with default session settings
@@ -115,18 +115,11 @@ final class AudioPlayerEngine: @unchecked Sendable {
                 self.buffering = false
             }
 
-            if avail < needed {
-                // Re-enter smooth pre-buffering instead of emitting choppy half-frames
-                self.buffering = true
-                os_unfair_lock_unlock(&self.ringLock)
-                for buf in abl {
-                    if let ptr = buf.mData { memset(ptr, 0, Int(buf.mDataByteSize)) }
-                }
-                return noErr
-            }
-
             let outChannels = abl.count
-            for f in 0..<frames {
+            let availFrames = avail / max(1, chCount)
+            let framesToRead = min(frames, availFrames)
+
+            for f in 0..<framesToRead {
                 for c in 0..<chCount {
                     let sample = self.ring[self.readIndex]
                     self.readIndex = (self.readIndex + 1) % self.capacitySamples
@@ -135,7 +128,25 @@ final class AudioPlayerEngine: @unchecked Sendable {
                     }
                 }
             }
-            self.availableSamples -= needed
+            self.availableSamples -= framesToRead * chCount
+
+            if framesToRead < frames {
+                // Zero-fill only the remaining tail; re-enter prebuffer only if completely dry
+                if self.availableSamples == 0 {
+                    self.buffering = true
+                }
+                os_unfair_lock_unlock(&self.ringLock)
+                for c in 0..<outChannels {
+                    if let mData = abl[c].mData {
+                        let ptr = mData.assumingMemoryBound(to: Float.self)
+                        for f in framesToRead..<frames {
+                            ptr[f] = 0
+                        }
+                    }
+                }
+                return noErr
+            }
+
             os_unfair_lock_unlock(&self.ringLock)
             return noErr
         }
