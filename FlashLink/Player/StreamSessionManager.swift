@@ -168,7 +168,7 @@ final class StreamSessionManager: ObservableObject {
                     let wan = WanRouteClient(hostRecord: record, store: store)
                     wanClient = wan
                     let ep = try await wan.open { [weak self] msg in
-                        self?.phase = .connecting(msg)
+                        Task { @MainActor in self?.phase = .connecting(msg) }
                     }
                     connectIp = ep.host
                     connectPort = ep.basePort
