@@ -3,25 +3,38 @@ import AVFoundation
 import Foundation
 import os
 
-/// Low-latency CoreAudio pull-based PCM player using AVAudioSourceNode + ring buffer.
+/// Low-latency CoreAudio pull-based PCM player using AVAudioSourceNode + jitter-buffered ring buffer.
 final class AudioPlayerEngine: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var ringLock = os_unfair_lock_s()
 
-    // Interleaved Float32 ring buffer (~170ms capacity at 48kHz stereo)
-    private let capacitySamples = 16384
+    // Interleaved Float32 ring buffer (~340ms capacity at 48kHz stereo)
+    private let capacitySamples = 32768
     private var ring: [Float]
     private var readIndex = 0
     private var writeIndex = 0
     private var availableSamples = 0
+    private var buffering = true
     private var channels = 2
     private var sampleRate: Double = 48000
     private var localMuted = false
     private var observersRegistered = false
 
+    // 25ms jitter prebuffer (2400 samples @ 48kHz stereo) prevents micro-underrun crackles
+    private var prebufferSamples: Int {
+        Int(sampleRate * 0.025) * channels
+    }
+    // Trim only if latency exceeds ~140ms, trimming back to ~45ms
+    private var maxLatencySamples: Int {
+        Int(sampleRate * 0.140) * channels
+    }
+    private var targetLatencySamples: Int {
+        Int(sampleRate * 0.045) * channels
+    }
+
     init() {
-        ring = [Float](repeating: 0, count: 16384)
+        ring = [Float](repeating: 0, count: 32768)
     }
 
     func configure(sampleRate: Int32, channels: Int32) {
@@ -42,13 +55,15 @@ final class AudioPlayerEngine: @unchecked Sendable {
         readIndex = 0
         writeIndex = 0
         availableSamples = 0
+        buffering = true
         os_unfair_lock_unlock(&ringLock)
 
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            // Use .playback (never .playAndRecord) so AirPods/Bluetooth stay in full high-quality A2DP stereo
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setPreferredSampleRate(sampleRate)
-            try session.setPreferredIOBufferDuration(0.005)
+            try session.setPreferredIOBufferDuration(0.010)
             try session.setActive(true)
         } catch {
             // Continue with default session settings
@@ -65,6 +80,7 @@ final class AudioPlayerEngine: @unchecked Sendable {
 
         let newEngine = AVAudioEngine()
         let chCount = channels
+        let prebuf = prebufferSamples
         let node = AVAudioSourceNode(format: format) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
             guard let self else { return noErr }
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
@@ -74,46 +90,53 @@ final class AudioPlayerEngine: @unchecked Sendable {
             os_unfair_lock_lock(&self.ringLock)
             let muted = self.localMuted
             let avail = self.availableSamples
-            if muted || avail < chCount {
-                if muted && avail > 0 {
-                    // Drain buffer while muted so unmuting has zero stale lag
+
+            if muted {
+                if avail > 0 {
                     let drop = min(avail, needed)
                     self.readIndex = (self.readIndex + drop) % self.capacitySamples
                     self.availableSamples -= drop
                 }
                 os_unfair_lock_unlock(&self.ringLock)
                 for buf in abl {
-                    if let ptr = buf.mData {
-                        memset(ptr, 0, Int(buf.mDataByteSize))
-                    }
+                    if let ptr = buf.mData { memset(ptr, 0, Int(buf.mDataByteSize)) }
                 }
                 return noErr
             }
 
-            let framesToRead = min(frames, avail / chCount)
-            for f in 0..<framesToRead {
-                for c in 0..<min(chCount, abl.count) {
+            if self.buffering {
+                if avail < prebuf {
+                    os_unfair_lock_unlock(&self.ringLock)
+                    for buf in abl {
+                        if let ptr = buf.mData { memset(ptr, 0, Int(buf.mDataByteSize)) }
+                    }
+                    return noErr
+                }
+                self.buffering = false
+            }
+
+            if avail < needed {
+                // Re-enter smooth pre-buffering instead of emitting choppy half-frames
+                self.buffering = true
+                os_unfair_lock_unlock(&self.ringLock)
+                for buf in abl {
+                    if let ptr = buf.mData { memset(ptr, 0, Int(buf.mDataByteSize)) }
+                }
+                return noErr
+            }
+
+            let outChannels = abl.count
+            for f in 0..<frames {
+                for c in 0..<chCount {
                     let sample = self.ring[self.readIndex]
                     self.readIndex = (self.readIndex + 1) % self.capacitySamples
-                    if let mData = abl[c].mData {
+                    if c < outChannels, let mData = abl[c].mData {
                         mData.assumingMemoryBound(to: Float.self)[f] = sample
                     }
                 }
             }
-            self.availableSamples -= framesToRead * chCount
+            self.availableSamples -= needed
             os_unfair_lock_unlock(&self.ringLock)
-
-            // Zero-fill any remaining frames if buffer underran
-            if framesToRead < frames {
-                for c in 0..<min(chCount, abl.count) {
-                    if let mData = abl[c].mData {
-                        let ptr = mData.assumingMemoryBound(to: Float.self)
-                        for f in framesToRead..<frames {
-                            ptr[f] = 0
-                        }
-                    }
-                }
-            }
             return noErr
         }
 
@@ -135,6 +158,7 @@ final class AudioPlayerEngine: @unchecked Sendable {
     func setLocalMuted(_ muted: Bool) {
         os_unfair_lock_lock(&ringLock)
         localMuted = muted
+        if !muted { buffering = true }
         os_unfair_lock_unlock(&ringLock)
     }
 
@@ -144,11 +168,12 @@ final class AudioPlayerEngine: @unchecked Sendable {
         let scale: Float = 1.0 / 32768.0
 
         os_unfair_lock_lock(&ringLock)
-        // If latency builds beyond ~65ms (6400 samples @ 48kHz stereo), drop oldest samples
-        let maxLatencySamples = 6400
-        if availableSamples + count > maxLatencySamples {
-            let overflow = (availableSamples + count) - maxLatencySamples
-            let drop = min(availableSamples, (overflow / max(1, channels)) * max(1, channels))
+        let maxLat = maxLatencySamples
+        if availableSamples + count > maxLat {
+            let target = targetLatencySamples
+            let excess = max(0, (availableSamples + count) - target)
+            let alignedDrop = (excess / max(1, channels)) * max(1, channels)
+            let drop = min(availableSamples, alignedDrop)
             readIndex = (readIndex + drop) % capacitySamples
             availableSamples -= drop
         }
