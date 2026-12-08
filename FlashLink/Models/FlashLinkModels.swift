@@ -257,6 +257,11 @@ enum ThemePreset: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct GamepadControlPos: Codable, Equatable {
+    var normX: Double
+    var normY: Double
+}
+
 struct StreamSettings: Codable, Equatable {
     var resolution: ResolutionPreset = .p1080
     var fps: Int = 60
@@ -273,6 +278,36 @@ struct StreamSettings: Codable, Equatable {
     var theme: ThemePreset = .sakura
     var orbNormX: Double = 0.06
     var orbNormY: Double = 0.22
+    var gamepadLayout: [String: GamepadControlPos] = [:]
+
+    init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case resolution, fps, bitrateKbps, preferHevc, audioRoute, audioAfter
+        case touchMode, trackpadSensitivity, showSystemCursor, showStatsHud
+        case showPinnedShortcuts, showVirtualGamepad, theme, orbNormX, orbNormY
+        case gamepadLayout
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        resolution = try c.decodeIfPresent(ResolutionPreset.self, forKey: .resolution) ?? .p1080
+        fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 60
+        bitrateKbps = try c.decodeIfPresent(Int.self, forKey: .bitrateKbps) ?? 20000
+        preferHevc = try c.decodeIfPresent(Bool.self, forKey: .preferHevc) ?? true
+        audioRoute = try c.decodeIfPresent(AudioRouteMode.self, forKey: .audioRoute) ?? .both
+        audioAfter = try c.decodeIfPresent(AudioAfterDisconnect.self, forKey: .audioAfter) ?? .follow
+        touchMode = try c.decodeIfPresent(TouchControlMode.self, forKey: .touchMode) ?? .directTouch
+        trackpadSensitivity = try c.decodeIfPresent(Double.self, forKey: .trackpadSensitivity) ?? 1.2
+        showSystemCursor = try c.decodeIfPresent(Bool.self, forKey: .showSystemCursor) ?? true
+        showStatsHud = try c.decodeIfPresent(Bool.self, forKey: .showStatsHud) ?? true
+        showPinnedShortcuts = try c.decodeIfPresent(Bool.self, forKey: .showPinnedShortcuts) ?? true
+        showVirtualGamepad = try c.decodeIfPresent(Bool.self, forKey: .showVirtualGamepad) ?? false
+        theme = try c.decodeIfPresent(ThemePreset.self, forKey: .theme) ?? .sakura
+        orbNormX = try c.decodeIfPresent(Double.self, forKey: .orbNormX) ?? 0.06
+        orbNormY = try c.decodeIfPresent(Double.self, forKey: .orbNormY) ?? 0.22
+        gamepadLayout = try c.decodeIfPresent([String: GamepadControlPos].self, forKey: .gamepadLayout) ?? [:]
+    }
 }
 
 enum GameLauncherKind: String, Codable, CaseIterable, Identifiable {

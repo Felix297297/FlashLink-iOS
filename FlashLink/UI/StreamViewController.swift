@@ -32,6 +32,7 @@ struct StreamPlayerScreen: View {
     @State private var newGameTarget = ""
     @State private var toggleKeyboardToken = 0
     @State private var resetZoomToken = 0
+    @State private var editGamepadToken = 0
 
     private var accent: Color { store.settings.theme.accentColor }
 
@@ -42,6 +43,7 @@ struct StreamPlayerScreen: View {
                 store: store,
                 toggleKeyboardToken: toggleKeyboardToken,
                 resetZoomToken: resetZoomToken,
+                editGamepadToken: editGamepadToken,
                 onOpenControlCenter: {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                         showControlCenter.toggle()
@@ -344,6 +346,14 @@ struct StreamPlayerScreen: View {
                     }
                     pillToggle(title: "重設 1× 縮放", active: false) {
                         resetZoomToken += 1
+                        showControlCenter = false
+                    }
+                    pillToggle(title: "自訂手掣鍵位", active: false) {
+                        if !store.settings.showVirtualGamepad {
+                            store.settings.showVirtualGamepad = true
+                            store.saveSettings()
+                        }
+                        editGamepadToken += 1
                         showControlCenter = false
                     }
                 }
@@ -780,6 +790,7 @@ struct StreamViewControllerWrapper: UIViewControllerRepresentable {
     @ObservedObject var store: HostStore
     let toggleKeyboardToken: Int
     let resetZoomToken: Int
+    let editGamepadToken: Int
     let onOpenControlCenter: () -> Void
 
     func makeUIViewController(context: Context) -> StreamViewController {
@@ -789,7 +800,8 @@ struct StreamViewControllerWrapper: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: StreamViewController, context: Context) {
         uiViewController.syncSettings(
             toggleKeyboardToken: toggleKeyboardToken,
-            resetZoomToken: resetZoomToken
+            resetZoomToken: resetZoomToken,
+            editGamepadToken: editGamepadToken
         )
     }
 }
@@ -809,13 +821,17 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
     private var keyboardVisible = false
     private var lastToggleToken = 0
     private var lastResetZoomToken = 0
+    private var lastEditGamepadToken = 0
 
-    // Zoom & pan state
+    // Zoom & pan & scroll state
     private var currentZoom: CGFloat = 1.0
     private var panOffset: CGPoint = .zero
+    private var pinchActivated = false
     private var trackpadAccumX: CGFloat = 0
     private var trackpadAccumY: CGFloat = 0
+    private var scrollAccumY: CGFloat = 0
     private var trackpadDragging = false
+    private var lastLongPressPoint: CGPoint = .zero
     private var directDragging = false
 
     private let haptic = UIImpactFeedbackGenerator(style: .light)
@@ -840,6 +856,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
         videoCanvas.frame = view.bounds
         videoCanvas.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         videoCanvas.backgroundColor = .black
+        videoCanvas.isUserInteractionEnabled = !store.settings.showVirtualGamepad
         view.addSubview(videoCanvas)
 
         session.videoLayer.displayLayer.frame = videoCanvas.bounds
@@ -864,7 +881,7 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
         layoutShortcutButtons()
     }
 
-    func syncSettings(toggleKeyboardToken: Int, resetZoomToken: Int) {
+    func syncSettings(toggleKeyboardToken: Int, resetZoomToken: Int, editGamepadToken: Int) {
         if toggleKeyboardToken != lastToggleToken {
             lastToggleToken = toggleKeyboardToken
             toggleKeyboard()
@@ -873,7 +890,20 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
             lastResetZoomToken = resetZoomToken
             resetZoom()
         }
-        gamepadView.isHidden = !store.settings.showVirtualGamepad
+        if editGamepadToken != lastEditGamepadToken {
+            lastEditGamepadToken = editGamepadToken
+            gamepadView.isHidden = false
+            gamepadView.isEditingLayout = true
+            view.bringSubviewToFront(gamepadView)
+            view.bringSubviewToFront(orbButton)
+        }
+        let gamepadActive = store.settings.showVirtualGamepad
+        gamepadView.isHidden = !gamepadActive
+        if !gamepadActive {
+            gamepadView.isEditingLayout = false
+        }
+        // Disable screen touch/mouse controls whenever virtual gamepad is active
+        videoCanvas.isUserInteractionEnabled = !gamepadActive
         orbButton.tintColor = UIColor(store.settings.theme.accentColor)
         rebuildShortcutButtons()
     }
@@ -894,7 +924,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
         tap3.delegate = self
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.42
+        longPress.minimumPressDuration = 0.35
+        longPress.allowableMovement = 14
         longPress.delegate = self
 
         let pan1 = UIPanGestureRecognizer(target: self, action: #selector(handleOneFingerPan(_:)))
@@ -915,8 +946,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.delegate = self
 
+        // Keep 2-finger right-click instant (do not wait for 3-finger tap failure)
         tap1.require(toFail: tap2)
-        tap2.require(toFail: tap3)
 
         videoCanvas.addGestureRecognizer(tap1)
         videoCanvas.addGestureRecognizer(tap2)
@@ -930,8 +961,8 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        return (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIPanGestureRecognizer) ||
-               (gestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer is UIPinchGestureRecognizer)
+        // Never allow pinch to hijack two-finger scrolling
+        return false
     }
 
     @objc private func handleSingleTap(_ g: UITapGestureRecognizer) {
@@ -952,11 +983,17 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     @objc private func handleTwoFingerTap(_ g: UITapGestureRecognizer) {
-        if store.settings.touchMode == .trackpad {
-            _ = fl_ml_send_mouse_button(0x07, 0x03)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-                _ = fl_ml_send_mouse_button(0x08, 0x03)
-            }
+        haptic.impactOccurred()
+        if store.settings.touchMode == .directTouch {
+            let pt = g.location(in: videoCanvas)
+            sendMousePos(pt)
+            showTapRing(at: g.location(in: view), color: .systemPink)
+        } else {
+            showTapRing(at: g.location(in: view), color: .systemPink)
+        }
+        _ = fl_ml_send_mouse_button(0x07, 0x03)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+            _ = fl_ml_send_mouse_button(0x08, 0x03)
         }
     }
 
@@ -977,12 +1014,31 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
                 }
             }
         } else {
+            let loc = g.location(in: view)
             switch g.state {
             case .began:
                 haptic.impactOccurred()
                 trackpadDragging = true
+                lastLongPressPoint = loc
+                showTapRing(at: loc, color: .systemCyan)
                 _ = fl_ml_send_mouse_button(0x07, 0x01)
-            case .ended, .cancelled:
+            case .changed:
+                if trackpadDragging {
+                    let dx = loc.x - lastLongPressPoint.x
+                    let dy = loc.y - lastLongPressPoint.y
+                    lastLongPressPoint = loc
+                    let sens = CGFloat(store.settings.trackpadSensitivity)
+                    trackpadAccumX += dx * sens
+                    trackpadAccumY += dy * sens
+                    let ix = Int16(clamping: Int(trackpadAccumX))
+                    let iy = Int16(clamping: Int(trackpadAccumY))
+                    trackpadAccumX -= CGFloat(ix)
+                    trackpadAccumY -= CGFloat(iy)
+                    if ix != 0 || iy != 0 {
+                        _ = fl_ml_send_mouse_move(ix, iy)
+                    }
+                }
+            case .ended, .cancelled, .failed:
                 if trackpadDragging {
                     trackpadDragging = false
                     _ = fl_ml_send_mouse_button(0x08, 0x01)
@@ -1029,15 +1085,22 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     @objc private func handleTwoFingerPan(_ g: UIPanGestureRecognizer) {
+        if g.state == .began {
+            scrollAccumY = 0
+        }
         let delta = g.translation(in: view)
         g.setTranslation(.zero, in: view)
-        if currentZoom > 1.05 {
+        if currentZoom > 1.08 {
             panOffset.x += delta.x
             panOffset.y += delta.y
             applyVideoTransform()
         } else {
-            let scrollAmount = Int16(clamping: Int((delta.y * 4.5).rounded()))
-            if scrollAmount != 0 {
+            // Smooth two-finger vertical scroll in both Trackpad and Direct Touch modes
+            scrollAccumY += delta.y * 8.0
+            let step = Int(scrollAccumY)
+            if abs(step) >= 12 {
+                scrollAccumY -= CGFloat(step)
+                let scrollAmount = Int16(clamping: step)
                 _ = fl_ml_send_high_res_scroll(scrollAmount)
             }
         }
@@ -1069,14 +1132,30 @@ final class StreamViewController: UIViewController, UIGestureRecognizerDelegate 
     }
 
     @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
-        if g.state == .changed {
+        switch g.state {
+        case .began:
+            pinchActivated = false
+        case .changed:
+            // Require deliberate pinch/spread (>16%) so parallel 2-finger scrolling never triggers zoom
+            if !pinchActivated {
+                if abs(g.scale - 1.0) < 0.16 {
+                    return
+                }
+                pinchActivated = true
+                g.scale = 1.0
+                return
+            }
             currentZoom = max(1.0, min(4.0, currentZoom * g.scale))
             g.scale = 1.0
-            if currentZoom <= 1.02 {
+            if currentZoom <= 1.04 {
                 currentZoom = 1.0
                 panOffset = .zero
             }
             applyVideoTransform()
+        case .ended, .cancelled:
+            pinchActivated = false
+        default:
+            break
         }
     }
 
