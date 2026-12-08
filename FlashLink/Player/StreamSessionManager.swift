@@ -2,6 +2,20 @@
 import Foundation
 import UIKit
 
+private final class MoonlightBridgeHolder: @unchecked Sendable {
+    let videoLayer: VideoDecoderLayer
+    let audioEngine: AudioPlayerEngine
+    weak var session: StreamSessionManager?
+
+    init(videoLayer: VideoDecoderLayer, audioEngine: AudioPlayerEngine, session: StreamSessionManager) {
+        self.videoLayer = videoLayer
+        self.audioEngine = audioEngine
+        self.session = session
+    }
+}
+
+nonisolated(unsafe) private var gBridgeHolder: MoonlightBridgeHolder?
+
 @MainActor
 final class StreamSessionManager: ObservableObject {
     enum Phase: Equatable {
@@ -40,8 +54,6 @@ final class StreamSessionManager: ObservableObject {
     private var settingReqId: UInt32 = 1
     private var pendingSettingCallbacks: [UInt32: (UInt32, UInt32) -> Void] = [:]
     private var connectResume: ((Result<Void, Error>) -> Void)?
-
-    private static weak var currentInstance: StreamSessionManager?
 
     init() {
         let s = store.settings
@@ -339,7 +351,7 @@ final class StreamSessionManager: ObservableObject {
                                 isRemote: Bool,
                                 riKey: [UInt8],
                                 riIv: [UInt8]) async throws {
-        Self.currentInstance = self
+        gBridgeHolder = MoonlightBridgeHolder(videoLayer: videoLayer, audioEngine: audioEngine, session: self)
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             var resumed = false
@@ -359,39 +371,40 @@ final class StreamSessionManager: ObservableObject {
 
             var cbs = fl_ml_callbacks()
             cbs.on_stage = { state, stageName, errCode, _ in
-                guard let mgr = StreamSessionManager.currentInstance else { return }
+                guard let holder = gBridgeHolder else { return }
                 let stage = stageName.map { String(cString: $0) } ?? ""
                 if state == 2 {
-                    Task { @MainActor in
-                        mgr.connectResume?(.failure(WanRouteError.failed("串流階段失敗（\(stage)：\(errCode)）")))
+                    DispatchQueue.main.async {
+                        holder.session?.connectResume?(.failure(WanRouteError.failed("串流階段失敗（\(stage)：\(errCode)）")))
                     }
                 } else if state == 3 {
-                    Task { @MainActor in
-                        mgr.connectResume?(.success(()))
+                    DispatchQueue.main.async {
+                        holder.session?.connectResume?(.success(()))
                     }
                 } else if state == 4 {
-                    Task { @MainActor in
-                        mgr.handleUnexpectedTermination(code: Int(errCode))
+                    DispatchQueue.main.async {
+                        holder.session?.handleUnexpectedTermination(code: Int(errCode))
                     }
                 }
             }
             cbs.on_video_setup = { fmt, w, h, f, _ in
-                StreamSessionManager.currentInstance?.videoLayer.configure(videoFormat: fmt, width: w, height: h, fps: f)
+                gBridgeHolder?.videoLayer.configure(videoFormat: fmt, width: w, height: h, fps: f)
             }
             cbs.on_video_frame = { bytes, len, frameType, _, _ in
-                guard let mgr = StreamSessionManager.currentInstance, let bytes else { return -1 }
-                return mgr.videoLayer.submitAnnexB(bytes: bytes, length: Int(len), frameType: frameType)
+                guard let holder = gBridgeHolder, let bytes else { return -1 }
+                return holder.videoLayer.submitAnnexB(bytes: bytes, length: Int(len), frameType: frameType)
             }
             cbs.on_audio_setup = { sr, ch, _, _ in
-                StreamSessionManager.currentInstance?.audioEngine.configure(sampleRate: sr, channels: ch)
+                gBridgeHolder?.audioEngine.configure(sampleRate: sr, channels: ch)
             }
             cbs.on_audio_pcm = { pcm, frames, ch, _ in
-                guard let mgr = StreamSessionManager.currentInstance, let pcm else { return }
-                mgr.audioEngine.enqueuePCM(samples: pcm, frameCount: Int(frames), channels: Int(ch))
+                guard let holder = gBridgeHolder, let pcm else { return }
+                holder.audioEngine.enqueuePCM(samples: pcm, frameCount: Int(frames), channels: Int(ch))
             }
             cbs.on_setting = { kind, reqId, status, value, _ in
-                Task { @MainActor in
-                    guard let mgr = StreamSessionManager.currentInstance else { return }
+                guard let holder = gBridgeHolder else { return }
+                DispatchQueue.main.async {
+                    guard let mgr = holder.session else { return }
                     if let cb = mgr.pendingSettingCallbacks.removeValue(forKey: reqId) {
                         cb(status, value)
                     }

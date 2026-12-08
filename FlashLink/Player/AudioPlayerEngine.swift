@@ -12,7 +12,9 @@ final class AudioPlayerEngine {
     private var started = false
 
     func configure(sampleRate: Int32, channels: Int32) {
-        stop()
+        lock.lock()
+        defer { lock.unlock() }
+        stopLocked()
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [])
         try? session.setPreferredSampleRate(Double(sampleRate))
@@ -41,24 +43,28 @@ final class AudioPlayerEngine {
     }
 
     func setLocalMuted(_ muted: Bool) {
+        lock.lock()
         localMuted = muted
         playerNode.volume = muted ? 0.0 : 1.0
+        lock.unlock()
     }
 
     func enqueuePCM(samples: UnsafePointer<Int16>, frameCount: Int, channels: Int) {
-        guard started, let format = audioFormat, frameCount > 0 else { return }
-
         lock.lock()
-        let backlog = queuedBuffers
-        lock.unlock()
-        // Drop stale frames if latency builds up (> ~45ms)
-        if backlog > 8 { return }
+        guard started, engine.isRunning, let format = audioFormat, frameCount > 0, queuedBuffers <= 8 else {
+            lock.unlock()
+            return
+        }
 
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)) else {
+            lock.unlock()
             return
         }
         buffer.frameLength = AVAudioFrameCount(frameCount)
-        guard let floatChannels = buffer.floatChannelData else { return }
+        guard let floatChannels = buffer.floatChannelData else {
+            lock.unlock()
+            return
+        }
 
         let scale: Float = 1.0 / 32768.0
         for ch in 0..<channels {
@@ -68,27 +74,29 @@ final class AudioPlayerEngine {
             }
         }
 
-        lock.lock()
         queuedBuffers += 1
-        lock.unlock()
-
         playerNode.scheduleBuffer(buffer) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             self.queuedBuffers = max(0, self.queuedBuffers - 1)
             self.lock.unlock()
         }
+        lock.unlock()
     }
 
     func stop() {
+        lock.lock()
+        stopLocked()
+        lock.unlock()
+    }
+
+    private func stopLocked() {
         if started {
             playerNode.stop()
             engine.stop()
             engine.detach(playerNode)
             started = false
         }
-        lock.lock()
         queuedBuffers = 0
-        lock.unlock()
     }
 }

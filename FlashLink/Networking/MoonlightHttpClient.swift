@@ -128,11 +128,9 @@ final class MoonlightHttpClient {
         path += "&mode=\(width)x\(height)x\(fps)"
         path += "&additionalStates=1&sops=1"
         path += "&rikey=\(riKeyHex)&rikeyid=\(riKeyId)"
-        if action == "launch" {
-            path += "&localAudioPlayMode=\(localAudioPlayMode)"
-            path += "&surroundAudioInfo=\(surround)"
-            path += "&corever=1"
-        }
+        path += "&localAudioPlayMode=\(localAudioPlayMode)"
+        path += "&surroundAudioInfo=\(surround)"
+        path += "&corever=1"
         let xml = try await httpsGet(path: path, timeoutMs: 12000)
         if let sessionUrl = Self.xmlTag("sessionUrl0", in: xml), !sessionUrl.isEmpty {
             return sessionUrl
