@@ -85,25 +85,24 @@ final class StreamSessionManager: ObservableObject {
 
         let lease = controlLease
         controlLease = nil
-
-        if let lock = lockScreenOnPrivacy {
-            Task.detached {
-                await lease?.leavePrivacy(lockScreen: lock)
-                lease?.stop(ended: true)
-            }
-        } else {
-            DispatchQueue.global().async {
-                lease?.stop(ended: true)
-            }
-        }
+        let wanToClose = wanClient
+        wanClient = nil
+        let wssToStop = wssBridge
+        wssBridge = nil
 
         fl_ml_stop()
         audioEngine.stop()
         videoLayer.reset()
-        wanClient?.close()
-        wanClient = nil
-        wssBridge?.stop()
-        wssBridge = nil
+
+        Task.detached {
+            if let lock = lockScreenOnPrivacy {
+                await lease?.leavePrivacy(lockScreen: lock)
+            }
+            lease?.stop(ended: true)
+            wanToClose?.close()
+            wssToStop?.stop()
+        }
+
         phase = .idle
     }
 
@@ -257,6 +256,18 @@ final class StreamSessionManager: ObservableObject {
             lease.startHeartbeat(managedAudio: managedAudio)
             audioEngine.setLocalMuted(store.settings.audioRoute == .host)
 
+            // If Windows is still switching back from Privacy Black-Screen, wait briefly for display to settle
+            let initialPrivacy = await lease.queryPrivacy().0
+            if initialPrivacy == .leaving || initialPrivacy == .preparing {
+                phase = .connecting("正在等待電腦螢幕切換完成…")
+                for _ in 0..<8 {
+                    if userCancelled { return }
+                    try? await Task.sleep(nanoseconds: 650_000_000)
+                    let st = await lease.queryPrivacy().0
+                    if st != .leaving && st != .preparing { break }
+                }
+            }
+
             // Launch Desktop (with automatic cancel + fresh launch fallback if a stale session was stuck)
             phase = .connecting("正在啟動 Windows 桌面串流…")
             let dims = currentResolution.dimensions(screenBounds: UIScreen.main.bounds.size)
@@ -314,11 +325,11 @@ final class StreamSessionManager: ObservableObject {
             do {
                 try await attemptLaunchAndStart(resumeExisting: wasRunning)
             } catch {
-                if wasRunning && !userCancelled {
+                if !userCancelled {
                     fl_ml_stop()
-                    phase = .connecting("正在重設舊工作階段並重新啟動串流…")
+                    phase = .connecting("正在重設工作階段並重新啟動串流…")
                     try? await http.cancelApp()
-                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
                     try await attemptLaunchAndStart(resumeExisting: false)
                 } else {
                     throw error
