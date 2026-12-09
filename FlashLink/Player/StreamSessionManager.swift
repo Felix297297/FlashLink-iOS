@@ -55,12 +55,58 @@ final class StreamSessionManager: ObservableObject {
     private var pendingSettingCallbacks: [UInt32: (UInt32, UInt32) -> Void] = [:]
     private var connectResume: ((Result<Void, Error>) -> Void)?
     private var pendingGameToLaunch: GameLauncherItem?
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var bgObservers: [NSObjectProtocol] = []
 
     init() {
         let s = store.settings
         currentBitrateKbps = s.bitrateKbps
         currentStreamFps = s.fps
         currentResolution = s.resolution
+
+        let bgObs = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleAppDidEnterBackground() }
+        }
+        let fgObs = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleAppWillEnterForeground() }
+        }
+        bgObservers = [bgObs, fgObs]
+    }
+
+    private func handleAppDidEnterBackground() {
+        guard case .streaming = phase else { return }
+        if bgTaskId == .invalid {
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "FlashLinkStreamKeepAlive") { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.bgTaskId != .invalid else { return }
+                    UIApplication.shared.endBackgroundTask(self.bgTaskId)
+                    self.bgTaskId = .invalid
+                }
+            }
+        }
+    }
+
+    private func handleAppWillEnterForeground() {
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+        if case .streaming = phase {
+            audioEngine.resumeIfNeeded()
+        } else if !userCancelled, case .failed = phase, let host = activeHost {
+            phase = .reconnecting("返回前景，正在自動恢復連線…")
+            Task {
+                await runConnectFlow(host: host, allowReconnect: true)
+            }
+        }
     }
 
     func connect(host: HostRecord, launchGame: GameLauncherItem? = nil) {

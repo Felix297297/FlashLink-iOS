@@ -17,6 +17,10 @@ final class VideoDecoderLayer {
     private let lock = NSLock()
     private var frameTimestamps: [CFTimeInterval] = []
     private(set) var firstFrameDelivered = false
+    private var isInBackground = false
+    private var needsIdrAfterResume = false
+    private var lastIdrRequestTime: CFTimeInterval = 0
+    private var lifecycleObservers: [NSObjectProtocol] = []
     var onFirstFrame: (() -> Void)?
 
     init() {
@@ -24,6 +28,36 @@ final class VideoDecoderLayer {
         displayLayer.backgroundColor = UIColor.black.cgColor
         if #available(iOS 15.0, *) {
             displayLayer.preventsDisplaySleepDuringVideoPlayback = true
+        }
+        let bgObs = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.isInBackground = true
+            self.lock.unlock()
+        }
+        let fgObs = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            self.isInBackground = false
+            self.needsIdrAfterResume = true
+            self.lastIdrRequestTime = 0
+            self.lock.unlock()
+            self.displayLayer.flush()
+        }
+        lifecycleObservers = [bgObs, fgObs]
+    }
+
+    deinit {
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -68,6 +102,31 @@ final class VideoDecoderLayer {
 
     func submitAnnexB(bytes: UnsafePointer<UInt8>, length: Int, frameType: Int32) -> Int32 {
         guard length > 0 else { return 0 }
+
+        lock.lock()
+        let bg = isInBackground
+        let waitingIdr = needsIdrAfterResume
+        let nowCheck = CACurrentMediaTime()
+        if bg {
+            lock.unlock()
+            // Keep Moonlight stream alive in background without feeding suspended VideoToolbox
+            return 0
+        }
+        if waitingIdr {
+            // FRAME_TYPE_IDR == 1 in Limelight.h
+            if frameType == 1 {
+                needsIdrAfterResume = false
+                lock.unlock()
+            } else {
+                let shouldRequest = (nowCheck - lastIdrRequestTime) > 0.35
+                if shouldRequest { lastIdrRequestTime = nowCheck }
+                lock.unlock()
+                return shouldRequest ? -1 : 0
+            }
+        } else {
+            lock.unlock()
+        }
+
         let slices = scanAnnexBNALs(bytes: bytes, length: length)
         if slices.isEmpty { return 0 }
 

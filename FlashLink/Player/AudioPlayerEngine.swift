@@ -233,6 +233,10 @@ final class AudioPlayerEngine: @unchecked Sendable {
     }
 
     @objc private func handleAudioRouteOrInterruption() {
+        resumeIfNeeded()
+    }
+
+    func resumeIfNeeded() {
         DispatchQueue.main.async { [weak self] in
             guard let self, let eng = self.engine else { return }
             if !eng.isRunning {
