@@ -679,14 +679,39 @@ final class StreamSessionManager: ObservableObject {
         _ = fl_ml_send_keyboard(vkEnter, 0x04, 0x00)
     }
 
+    /// Send UTF-8 text character-by-character with light pacing so Windows SendInput / IME
+    /// never reorders CJK characters and full-width punctuation (e.g. "，").
+    func sendTextPaced(_ text: String) {
+        guard !text.isEmpty else { return }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        Task.detached(priority: .userInitiated) {
+            let vkEnter = Int16(bitPattern: 0x8000 | 0x0D)
+            for ch in normalized {
+                if ch == "\n" {
+                    _ = fl_ml_send_keyboard(vkEnter, 0x03, 0x00)
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                    _ = fl_ml_send_keyboard(vkEnter, 0x04, 0x00)
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    continue
+                }
+                let s = String(ch)
+                let bytes = Array(s.utf8)
+                _ = s.withCString { cstr in
+                    fl_ml_send_utf8_text(cstr, UInt32(bytes.count))
+                }
+                let isPunct = ch.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.contains($0) || CharacterSet.symbols.contains($0) }
+                try? await Task.sleep(nanoseconds: isPunct ? 32_000_000 : 22_000_000)
+            }
+        }
+    }
+
     /// Paste iPhone clipboard text directly to the active Windows input field.
     @discardableResult
     func pasteClipboardToPC() -> Bool {
         guard let text = UIPasteboard.general.string, !text.isEmpty else { return false }
-        let bytes = Array(text.utf8)
-        _ = text.withCString { cstr in
-            fl_ml_send_utf8_text(cstr, UInt32(bytes.count))
-        }
+        sendTextPaced(text)
         return true
     }
 

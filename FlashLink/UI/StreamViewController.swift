@@ -775,11 +775,7 @@ struct StreamPlayerScreen: View {
     }
 
     private func sendUtf8Text(_ text: String) {
-        guard !text.isEmpty else { return }
-        let bytes = Array(text.utf8)
-        _ = text.withCString { cstr in
-            fl_ml_send_utf8_text(cstr, UInt32(bytes.count))
-        }
+        session.sendTextPaced(text)
     }
 }
 
