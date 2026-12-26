@@ -55,14 +55,30 @@ struct StreamPlayerScreen: View {
             )
             .ignoresSafeArea()
 
-            if store.settings.showStatsHud {
-                VStack {
-                    HStack {
-                        Spacer()
-                        statsHudPill
-                        Spacer()
+            if store.settings.showStatsHud || session.desktopRestricted {
+                VStack(spacing: 6) {
+                    if store.settings.showStatsHud {
+                        HStack {
+                            Spacer()
+                            statsHudPill
+                            Spacer()
+                        }
+                        .padding(.top, 8)
                     }
-                    .padding(.top, 8)
+                    if session.desktopRestricted {
+                        HStack(spacing: 6) {
+                            Image(systemName: "lock.shield.fill")
+                                .foregroundColor(.yellow)
+                            Text("電腦目前位於 UAC／鎖屏受限畫面")
+                                .font(.caption2.bold())
+                                .foregroundColor(.white)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.85))
+                        .clipShape(Capsule())
+                        .padding(.top, store.settings.showStatsHud ? 0 : 8)
+                    }
                     Spacer()
                 }
                 .allowsHitTesting(false)
@@ -131,11 +147,14 @@ struct StreamPlayerScreen: View {
 
     private var statsHudPill: some View {
         let highLatency = session.rttMs >= 80
+        let autoSuffix = store.settings.autoBitrate
+            ? String(format: "  ·  自動 %.1fM", Double(session.activeTargetBitrateKbps) / 1000.0)
+            : ""
         return HStack(spacing: 6) {
             Circle()
                 .fill(highLatency ? Color.red : Color.green)
                 .frame(width: 7, height: 7)
-            Text("\(session.rttMs)ms  ·  \(session.currentFps)幀")
+            Text("\(session.rttMs)ms  ·  \(session.currentFps)幀\(autoSuffix)")
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundColor(highLatency ? .red : .white)
         }
@@ -423,13 +442,20 @@ struct StreamPlayerScreen: View {
                     qualityPill("超清 · 40M", kbps: 40000)
                 }
                 HStack {
-                    Text("目標碼率")
+                    Text(store.settings.autoBitrate ? "碼率上限" : "目標碼率")
                         .font(.caption2)
                         .foregroundColor(.white.opacity(0.75))
                     Spacer()
-                    Text("\(session.currentBitrateKbps / 1000) Mbps · \(session.currentResolution.rawValue) · \(session.currentStreamFps)幀")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(.cyan)
+                    if store.settings.autoBitrate {
+                        let liveM = String(format: "%.1f", Double(session.activeTargetBitrateKbps) / 1000.0)
+                        Text("即時 \(liveM)M / 上限 \(session.currentBitrateKbps / 1000)M · \(session.currentResolution.rawValue) · \(session.currentStreamFps)幀")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.cyan)
+                    } else {
+                        Text("\(session.currentBitrateKbps / 1000) Mbps · \(session.currentResolution.rawValue) · \(session.currentStreamFps)幀")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.cyan)
+                    }
                 }
                 Slider(value: Binding(
                     get: { Double(session.currentBitrateKbps) },
@@ -437,6 +463,17 @@ struct StreamPlayerScreen: View {
                 ), in: 1000...100000, step: 1000, onEditingChanged: { editing in
                     if !editing { session.applyLiveBitrate(session.currentBitrateKbps) }
                 })
+                .tint(accent)
+
+                Toggle("自動調節碼率（依網路延遲自動升降，以上方碼率為上限）", isOn: Binding(
+                    get: { store.settings.autoBitrate },
+                    set: { v in
+                        session.setAutoBitrateEnabled(v)
+                        showToast(v ? "已開啟自動調節碼率" : "已切回固定碼率 \(session.currentBitrateKbps / 1000)M")
+                    }
+                ))
+                .font(.caption2)
+                .foregroundColor(.white.opacity(0.9))
                 .tint(accent)
 
                 HStack(spacing: 6) {
@@ -508,6 +545,21 @@ struct StreamPlayerScreen: View {
                         .font(.caption.bold())
                         .foregroundColor(session.privacyState == .on ? .green : .white.opacity(0.75))
                 }
+                if let desk = session.desktopInfo {
+                    Text("目前顯示：\(desk.displayLabel)")
+                        .font(.caption2)
+                        .foregroundColor(.cyan.opacity(0.9))
+                }
+                Toggle("防窺時自動匹配虛擬屏解析度 (v1.3+)", isOn: Binding(
+                    get: { store.settings.matchPrivacyResolution },
+                    set: { v in
+                        store.settings.matchPrivacyResolution = v
+                        store.saveSettings()
+                    }
+                ))
+                .font(.caption2)
+                .foregroundColor(.white.opacity(0.9))
+                .tint(accent)
                 if session.privacyState == .on || session.privacyState == .off {
                     Button {
                         session.togglePrivacy(session.privacyState != .on)
@@ -519,6 +571,22 @@ struct StreamPlayerScreen: View {
                             .padding(.vertical, 10)
                             .background(session.privacyState == .on ? Color.orange : accent)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    if session.privacyState == .on {
+                        Button {
+                            Task {
+                                let ok = await session.matchPrivacyVirtualResolution()
+                                showToast(ok ? "已將防窺虛擬屏匹配為目前串流解析度" : "電腦端未支援或暫無法調整虛擬屏解析度")
+                            }
+                        } label: {
+                            Text("立即匹配虛擬屏解析度 (\(session.currentResolution.rawValue))")
+                                .font(.caption2.bold())
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
                     }
                 } else if !session.privacyReason.isEmpty {
                     Text(session.privacyReason)

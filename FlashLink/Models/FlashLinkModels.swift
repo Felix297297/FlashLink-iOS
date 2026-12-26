@@ -262,11 +262,28 @@ struct GamepadControlPos: Codable, Equatable {
     var normY: Double
 }
 
+struct DesktopInfo: Equatable {
+    let width: Int
+    let height: Int
+    let isVirtual: Bool
+    let availableModes: [(width: Int, height: Int)]
+
+    static func == (lhs: DesktopInfo, rhs: DesktopInfo) -> Bool {
+        lhs.width == rhs.width && lhs.height == rhs.height && lhs.isVirtual == rhs.isVirtual
+    }
+
+    var displayLabel: String {
+        "\(isVirtual ? "防窺虛擬屏" : "實體主螢幕") \(width)×\(height)"
+    }
+}
+
 struct StreamSettings: Codable, Equatable {
     var resolution: ResolutionPreset = .p1080
     var fps: Int = 60
     var bitrateKbps: Int = 20000
+    var autoBitrate: Bool = false
     var preferHevc: Bool = true
+    var matchPrivacyResolution: Bool = true
     var audioRoute: AudioRouteMode = .both
     var audioAfter: AudioAfterDisconnect = .follow
     var touchMode: TouchControlMode = .directTouch
@@ -283,7 +300,8 @@ struct StreamSettings: Codable, Equatable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case resolution, fps, bitrateKbps, preferHevc, audioRoute, audioAfter
+        case resolution, fps, bitrateKbps, autoBitrate, preferHevc, matchPrivacyResolution
+        case audioRoute, audioAfter
         case touchMode, trackpadSensitivity, showSystemCursor, showStatsHud
         case showPinnedShortcuts, showVirtualGamepad, theme, orbNormX, orbNormY
         case gamepadLayout
@@ -294,7 +312,9 @@ struct StreamSettings: Codable, Equatable {
         resolution = try c.decodeIfPresent(ResolutionPreset.self, forKey: .resolution) ?? .p1080
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 60
         bitrateKbps = try c.decodeIfPresent(Int.self, forKey: .bitrateKbps) ?? 20000
+        autoBitrate = try c.decodeIfPresent(Bool.self, forKey: .autoBitrate) ?? false
         preferHevc = try c.decodeIfPresent(Bool.self, forKey: .preferHevc) ?? true
+        matchPrivacyResolution = try c.decodeIfPresent(Bool.self, forKey: .matchPrivacyResolution) ?? true
         audioRoute = try c.decodeIfPresent(AudioRouteMode.self, forKey: .audioRoute) ?? .both
         audioAfter = try c.decodeIfPresent(AudioAfterDisconnect.self, forKey: .audioAfter) ?? .follow
         touchMode = try c.decodeIfPresent(TouchControlMode.self, forKey: .touchMode) ?? .directTouch

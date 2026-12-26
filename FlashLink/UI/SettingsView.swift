@@ -31,7 +31,9 @@ struct SettingsView: View {
                             set: { store.settings.bitrateKbps = Int($0) }
                         ), in: 2000...100000, step: 2000)
                     }
+                    Toggle("自動調節碼率（以上述碼率為上限）", isOn: $store.settings.autoBitrate)
                     Toggle("優先使用 HEVC (H.265) 硬體解碼", isOn: $store.settings.preferHevc)
+                    Toggle("防窺模式自動匹配虛擬屏解析度 (v1.3+)", isOn: $store.settings.matchPrivacyResolution)
                     Toggle("串流時顯示即時延遲與幀率浮窗", isOn: $store.settings.showStatsHud)
                 }
 

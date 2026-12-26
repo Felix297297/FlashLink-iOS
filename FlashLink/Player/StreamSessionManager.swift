@@ -30,12 +30,16 @@ final class StreamSessionManager: ObservableObject {
     @Published var phase: Phase = .idle
     @Published var routeLabel: String = ""
     @Published var rttMs: Int = 0
+    @Published var rttVarianceMs: Int = 0
     @Published var currentFps: Int = 0
     @Published var currentBitrateKbps: Int = 20000
+    @Published var activeTargetBitrateKbps: Int = 20000
     @Published var currentStreamFps: Int = 60
     @Published var currentResolution: ResolutionPreset = .p1080
     @Published var privacyState: PrivacyState = .checking
     @Published var privacyReason: String = ""
+    @Published var desktopRestricted: Bool = false
+    @Published var desktopInfo: DesktopInfo?
     @Published var displays: [DisplayInfo] = []
     @Published var displayNotice: String = ""
 
@@ -57,10 +61,13 @@ final class StreamSessionManager: ObservableObject {
     private var pendingGameToLaunch: GameLauncherItem?
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     private var bgObservers: [NSObjectProtocol] = []
+    private var autoBitrateTickCount: Int = 0
+    private var autoBitrateHealthyWindows: Int = 0
 
     init() {
         let s = store.settings
         currentBitrateKbps = s.bitrateKbps
+        activeTargetBitrateKbps = s.bitrateKbps
         currentStreamFps = s.fps
         currentResolution = s.resolution
 
@@ -116,8 +123,11 @@ final class StreamSessionManager: ObservableObject {
         pendingGameToLaunch = launchGame
         let s = store.settings
         currentBitrateKbps = s.bitrateKbps
+        activeTargetBitrateKbps = s.bitrateKbps
         currentStreamFps = s.fps
         currentResolution = s.resolution
+        desktopRestricted = false
+        desktopInfo = nil
 
         Task {
             await runConnectFlow(host: host, allowReconnect: true)
@@ -297,6 +307,12 @@ final class StreamSessionManager: ObservableObject {
                 store: store
             )
             self.controlLease = lease
+            self.desktopRestricted = false
+            lease.onDesktopRestrictedChanged = { [weak self] restricted in
+                Task { @MainActor in
+                    self?.desktopRestricted = restricted
+                }
+            }
             let audioCaps = await lease.queryAudioCapability()
             let managedAudio = audioCaps >= 2
             lease.startHeartbeat(managedAudio: managedAudio)
@@ -495,7 +511,11 @@ final class StreamSessionManager: ObservableObject {
                     }
                     if status == 0 {
                         switch kind {
-                        case 0: mgr.currentBitrateKbps = Int(value)
+                        case 0:
+                            mgr.activeTargetBitrateKbps = Int(value)
+                            if !mgr.store.settings.autoBitrate {
+                                mgr.currentBitrateKbps = Int(value)
+                            }
                         case 1: mgr.currentStreamFps = Int(value)
                         default: break
                         }
@@ -552,6 +572,9 @@ final class StreamSessionManager: ObservableObject {
 
     private func startStatsLoop() {
         statsTimer?.invalidate()
+        autoBitrateTickCount = 0
+        autoBitrateHealthyWindows = 0
+        activeTargetBitrateKbps = currentBitrateKbps
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -559,18 +582,72 @@ final class StreamSessionManager: ObservableObject {
                 var variance: UInt32 = 0
                 if fl_ml_get_rtt_ms(&rtt, &variance) == 0 {
                     self.rttMs = Int(rtt)
+                    self.rttVarianceMs = Int(variance)
                 }
                 self.currentFps = self.videoLayer.currentFps()
+                self.evaluateAutoBitrateTick()
             }
+        }
+    }
+
+    private func evaluateAutoBitrateTick() {
+        guard store.settings.autoBitrate, case .streaming = phase else { return }
+        autoBitrateTickCount += 1
+        // Evaluate every 2.0 seconds (4 ticks @ 0.5s)
+        guard autoBitrateTickCount % 4 == 0 else { return }
+
+        let cap = max(2000, currentBitrateKbps)
+        let floor = min(2000, cap)
+        let current = max(floor, min(cap, activeTargetBitrateKbps))
+        let fpsRatio = currentStreamFps > 0 ? Double(currentFps) / Double(currentStreamFps) : 1.0
+
+        var nextTarget = current
+        if rttMs >= 110 || rttVarianceMs >= 45 || (currentFps > 0 && fpsRatio < 0.72) {
+            autoBitrateHealthyWindows = 0
+            nextTarget = max(floor, Int(Double(current) * 0.75))
+        } else if rttMs >= 70 || rttVarianceMs >= 25 || (currentFps > 0 && fpsRatio < 0.85) {
+            autoBitrateHealthyWindows = 0
+            nextTarget = max(floor, Int(Double(current) * 0.88))
+        } else if rttMs < 55 && rttVarianceMs < 18 && (currentFps == 0 || fpsRatio >= 0.90) {
+            autoBitrateHealthyWindows += 1
+            if autoBitrateHealthyWindows >= 3 && current < cap {
+                autoBitrateHealthyWindows = 0
+                let stepped = max(current + 1000, Int(Double(current) * 1.15))
+                nextTarget = min(cap, stepped)
+            }
+        } else {
+            autoBitrateHealthyWindows = 0
+        }
+
+        // Snap to 500 kbps steps to avoid noisy micro-reconfigs
+        nextTarget = max(floor, min(cap, ((nextTarget + 250) / 500) * 500))
+        if abs(nextTarget - current) >= 500 {
+            let id = nextReqId()
+            _ = fl_ml_send_bitrate(id, UInt32(nextTarget))
+            activeTargetBitrateKbps = nextTarget
         }
     }
 
     // MARK: - Live Controls & Host Features
 
+    func setAutoBitrateEnabled(_ enabled: Bool) {
+        store.settings.autoBitrate = enabled
+        store.saveSettings()
+        autoBitrateTickCount = 0
+        autoBitrateHealthyWindows = 0
+        if !enabled {
+            let id = nextReqId()
+            _ = fl_ml_send_bitrate(id, UInt32(currentBitrateKbps))
+            activeTargetBitrateKbps = currentBitrateKbps
+        }
+    }
+
     func applyLiveBitrate(_ kbps: Int) {
         let id = nextReqId()
         _ = fl_ml_send_bitrate(id, UInt32(kbps))
         currentBitrateKbps = kbps
+        activeTargetBitrateKbps = kbps
+        autoBitrateHealthyWindows = 0
         store.settings.bitrateKbps = kbps
         store.saveSettings()
     }
@@ -590,6 +667,13 @@ final class StreamSessionManager: ObservableObject {
         currentResolution = preset
         store.settings.resolution = preset
         store.saveSettings()
+        if privacyState == .on && store.settings.matchPrivacyResolution {
+            Task {
+                if let updated = await controlLease?.setVirtualDesktopResolution(width: dims.width, height: dims.height) {
+                    self.desktopInfo = updated
+                }
+            }
+        }
     }
 
     func applySystemCursor(visible: Bool) {
@@ -611,6 +695,7 @@ final class StreamSessionManager: ObservableObject {
         let p = await lease.queryPrivacy()
         privacyState = p.0
         privacyReason = p.1
+        desktopInfo = await lease.queryDesktop()
         let d = await lease.listDisplays()
         if d.status == "ok" {
             displays = d.displays
@@ -633,8 +718,23 @@ final class StreamSessionManager: ObservableObject {
             let res = await lease.setPrivacy(enabled: enable)
             privacyState = res.0
             privacyReason = res.1
+            if enable && res.0 == .on && store.settings.matchPrivacyResolution {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                await matchPrivacyVirtualResolution()
+            }
             await refreshPrivacyAndDisplays()
         }
+    }
+
+    @discardableResult
+    func matchPrivacyVirtualResolution() async -> Bool {
+        guard let lease = controlLease else { return false }
+        let dims = currentResolution.dimensions(screenBounds: UIScreen.main.bounds.size)
+        if let updated = await lease.setVirtualDesktopResolution(width: dims.width, height: dims.height) {
+            desktopInfo = updated
+            return true
+        }
+        return false
     }
 
     func selectDisplay(id: String) {

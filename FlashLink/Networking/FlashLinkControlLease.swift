@@ -17,6 +17,10 @@ final class FlashLinkControlLease: @unchecked Sendable {
     private var routeMode: AudioRouteMode
     private var afterPolicy: AudioAfterDisconnect
     private var managed: Bool = false
+    private var legacyStreamV3: Bool = false
+    private var lastDesktopRestricted: Bool = false
+
+    var onDesktopRestrictedChanged: ((Bool) -> Void)?
 
     init(host: String,
          basePort: Int,
@@ -43,6 +47,8 @@ final class FlashLinkControlLease: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.managed = managedAudio
+            self.legacyStreamV3 = false
+            self.lastDesktopRestricted = false
             self.closed = false
             self.sessionId = Int64(Date().timeIntervalSince1970 * 1000)
             self.sequence = 0
@@ -115,6 +121,25 @@ final class FlashLinkControlLease: @unchecked Sendable {
         return Self.parseDisplaysReply(reply)
     }
 
+    /// FlashLink v1.3.0: Query current primary/virtual desktop resolution and available VDD modes.
+    func queryDesktop() async -> DesktopInfo? {
+        let reply = await sendCommand("FLASHLINK_DESKTOP/1 query", timeoutMs: 2200)
+        return Self.parseDesktopReply(reply)
+    }
+
+    /// FlashLink v1.3.0: Resize active MttVDD privacy virtual display to match client stream resolution.
+    func setVirtualDesktopResolution(width: Int, height: Int) async -> DesktopInfo? {
+        var w = max(64, min(4096, (width / 2) * 2))
+        var h = max(64, min(4096, (height / 2) * 2))
+        if w * h > 4096 * 2160 {
+            let scale = sqrt(Double(4096 * 2160) / Double(w * h))
+            w = max(64, (Int(Double(w) * scale) / 2) * 2)
+            h = max(64, (Int(Double(h) * scale) / 2) * 2)
+        }
+        let reply = await sendCommand("FLASHLINK_DESKTOP/1 virtual \(w) \(h)", timeoutMs: 3200)
+        return Self.parseDesktopReply(reply)
+    }
+
     private func sendBeat() {
         guard !closed else { return }
         sendBeatSync()
@@ -124,18 +149,54 @@ final class FlashLinkControlLease: @unchecked Sendable {
     }
 
     private func sendBeatSync() {
-        let msg: String
         if managed {
             sequence += 1
             let vol = Int((AVAudioSession.sharedInstance().outputVolume * 100).rounded())
             let clamped = max(0, min(100, vol))
             let muted = clamped == 0 ? 1 : 0
             let routeStr = (phase == "prepare" || phase == "cancel") ? "controller" : routeMode.rawValue
-            msg = "FLASHLINK_STREAM/2 \(sessionId) \(sequence) \(phase) \(routeStr) \(afterPolicy.rawValue) \(clamped) \(muted)"
+            let payloadTail = "\(sessionId) \(sequence) \(phase) \(routeStr) \(afterPolicy.rawValue) \(clamped) \(muted)"
+
+            if phase == "live" && !legacyStreamV3 {
+                let reply = exchangeBlocking(message: "FLASHLINK_STREAM/3 \(payloadTail)", timeoutMs: 1800)
+                if reply == "NO" {
+                    legacyStreamV3 = true
+                    _ = exchangeBlocking(message: "FLASHLINK_STREAM/2 \(payloadTail)", timeoutMs: 1800)
+                } else {
+                    handleStreamV3Reply(reply)
+                }
+            } else {
+                _ = exchangeBlocking(message: "FLASHLINK_STREAM/2 \(payloadTail)", timeoutMs: 1800)
+            }
         } else {
-            msg = "FLASHLINK_STREAM/1"
+            if !legacyStreamV3 {
+                let reply = exchangeBlocking(message: "FLASHLINK_STREAM/3", timeoutMs: 1800)
+                if reply == "NO" {
+                    legacyStreamV3 = true
+                    _ = exchangeBlocking(message: "FLASHLINK_STREAM/1", timeoutMs: 1800)
+                } else {
+                    handleStreamV3Reply(reply)
+                }
+            } else {
+                _ = exchangeBlocking(message: "FLASHLINK_STREAM/1", timeoutMs: 1800)
+            }
         }
-        _ = exchangeBlocking(message: msg, timeoutMs: 1800)
+    }
+
+    private func handleStreamV3Reply(_ raw: String?) {
+        guard let line = raw?.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        let restricted: Bool
+        if line.hasPrefix("RESTRICTED ") || line == "RESTRICTED" {
+            restricted = true
+        } else if line.hasPrefix("READY ") || line == "READY" {
+            restricted = false
+        } else {
+            return
+        }
+        if restricted != lastDesktopRestricted {
+            lastDesktopRestricted = restricted
+            onDesktopRestrictedChanged?(restricted)
+        }
     }
 
     private func sendCommand(_ command: String, timeoutMs: Int = 2500) async -> String? {
@@ -209,5 +270,26 @@ final class FlashLinkControlLease: @unchecked Sendable {
             }
         }
         return ("ok", list)
+    }
+
+    private static func parseDesktopReply(_ raw: String?) -> DesktopInfo? {
+        guard let raw else { return nil }
+        let line = raw.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let parts = line.split(separator: " ")
+        guard parts.count >= 5, parts[0] == "DESKTOP/1", parts[1] == "OK",
+              let w = Int(parts[2]), let h = Int(parts[3]) else {
+            return nil
+        }
+        let isVirtual = (parts[4] == "VIRTUAL")
+        var modes: [(width: Int, height: Int)] = []
+        if parts.count > 5 {
+            for token in parts.dropFirst(5) {
+                let dims = token.split(separator: "x")
+                if dims.count == 2, let mw = Int(dims[0]), let mh = Int(dims[1]) {
+                    modes.append((mw, mh))
+                }
+            }
+        }
+        return DesktopInfo(width: w, height: h, isVirtual: isVirtual, availableModes: modes)
     }
 }
